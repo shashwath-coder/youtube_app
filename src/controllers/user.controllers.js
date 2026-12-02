@@ -245,16 +245,16 @@ const register_user=async(req,res)=>{
             secure:true
         }
     
-        const {access_token,new_refresh_token}=await generate_access_and_refresh_tokens(user._id)
+        const {access_token,refresh_token}=await generate_access_and_refresh_tokens(user._id)
     
         return res
         .status(200)
         .cookie("access_token",access_token,options)
-        .cookie("refresh_token",new_refresh_token,options)
+        .cookie("refresh_token",refresh_token,options)
         .json(
             new ApiResponse(
                 200,
-                {access_token,refresh_token:new_refresh_token},
+                {access_token,refresh_token:refresh_token},
                 "Access token refreshed"
             )
         )

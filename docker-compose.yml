@@ -11,6 +11,19 @@ services:
     networks:
       - videotube-net
 
+  # ---- cache / hot counters: Redis ----
+  redis:
+    image: redis:7
+    container_name: videotube-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"] # basic persistence so pending views survive a restart
+    ports:
+      - "6379:6379" # optional, for inspecting with redis-cli
+    volumes:
+      - redis_data:/data
+    networks:
+      - videotube-net
+
   # ---- stateless app: your Node/Express backend ----
   server:
     build: . # build the Dockerfile in this folder
@@ -19,18 +32,21 @@ services:
     env_file:
       - .env # your secrets (JWT, Cloudinary, CORS_ORIGIN) come from here
     environment:
-      # these OVERRIDE anything in .env, and are the two values that must be container-correct:
+      # these OVERRIDE anything in .env, and are the values that must be container-correct:
       - PORT=8000
       - DB_URL=mongodb://mongo:27017 # "mongo" = the service name above, NOT localhost
+      - REDIS_URL=redis://redis:6379 # "redis" = the redis service name
     ports:
       - "8000:8000"
     depends_on:
       - mongo
+      - redis
     networks:
       - videotube-net
 
 volumes:
   mongo_data: # the persistent disk for mongo
+  redis_data: # persistence for redis (append-only file)
 
 networks:
   videotube-net:

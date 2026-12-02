@@ -4,6 +4,7 @@ import { ApiResponse } from "../utils/ApiResponse.js";
 import { Video } from "../models/video.model.js";
 import { upload_on_cloudinary } from "../models/cloudinary.js";
 import mongoose from "mongoose";
+import { register_view, get_pending_views, get_pending_views_map } from "../utils/views.js";
 
 const upload_video=asyncHandler(async(req,res)=>{
 
@@ -75,17 +76,19 @@ const get_video = asyncHandler(async (req, res) => {
         throw new ApiError(400, "Invalid video ID");
     }
 
-    // Atomically increment views and return updated doc (previous code did this but checked is_owner before null-check)
-    const video = await Video.findByIdAndUpdate(
-        id,
-        { $inc: { views: 1 } },
-        { new: true }
-    ).populate("owner", "username full_name avatar");
+    // Read the video. The view counter is NO LONGER incremented in Mongo here —
+    // views now live in Redis (Layer 2) and are flushed to Mongo periodically.
+    const video = await Video.findById(id)
+        .populate("owner", "username full_name avatar");
 
     // Check existence before using video.owner (previous bug: used video.owner before null-check)
     if (!video) {
         throw new ApiError(404, "Video not found");
     }
+
+    // Count this view in Redis (fast INCR). This is the single place a view is counted
+    // (the old code counted here AND in stream_video => double-count; now fixed).
+    await register_view(id);
 
     // Safer ownership check using mongoose ObjectId.equals (handles strings/ObjectIds)
     const is_owner =
@@ -129,7 +132,12 @@ const get_video = asyncHandler(async (req, res) => {
         }
     }
 
-    return res.status(200).json(new ApiResponse(200, { video, is_owner }, "Video fetched"));
+    // True total = what's persisted in Mongo + what's still pending in Redis.
+    const pending = await get_pending_views(id);
+    const video_obj = video.toObject();
+    video_obj.views = (video.views || 0) + pending;
+
+    return res.status(200).json(new ApiResponse(200, { video: video_obj, is_owner }, "Video fetched"));
 });
 
 const toggle_like=asyncHandler(async(req,res)=>{
@@ -228,11 +236,9 @@ const stream_video=asyncHandler(async(req,res)=>{
         throw new ApiError(400,"Invalid video ID");
     }
 
-    const video = await Video.findByIdAndUpdate(
-        id,
-        { $inc: { views: 1 } },
-        { new: true }
-    ).select("video_file public_id");
+    // view counting now happens ONCE in get_video (via Redis); streaming the bytes
+    // is no longer a second +1. So here we just read the fields we need.
+    const video = await Video.findById(id).select("video_file public_id owner");
     if(!video) {
         throw new ApiError(404,"Video not found");
     }
@@ -319,7 +325,15 @@ const search_videos = asyncHandler(async (req, res) => {
     Video.countDocuments(filter)
   ]);
 
-  return res.status(200).json(new ApiResponse(200, { items, page, limit, total }, "Search results"));
+  // add Redis-pending views to each item so list totals match the single-video view
+  const pending_map = await get_pending_views_map(items.map((v) => v._id));
+  const items_with_views = items.map((v) => {
+    const obj = v.toObject();
+    obj.views = (v.views || 0) + (pending_map.get(String(v._id)) || 0);
+    return obj;
+  });
+
+  return res.status(200).json(new ApiResponse(200, { items: items_with_views, page, limit, total }, "Search results"));
 });
 
 
