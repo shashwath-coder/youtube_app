@@ -1,0 +1,37 @@
+services:
+  # ---- stateful store: MongoDB ----
+  mongo:
+    image: mongo:7
+    container_name: videotube-mongo
+    restart: unless-stopped
+    ports:
+      - "27017:27017" # exposed to the host so you can inspect with MongoDB Compass (optional)
+    volumes:
+      - mongo_data:/data/db # named volume => data survives container restarts/rebuilds
+    networks:
+      - videotube-net
+
+  # ---- stateless app: your Node/Express backend ----
+  server:
+    build: . # build the Dockerfile in this folder
+    container_name: videotube-server
+    restart: unless-stopped # if it exits before mongo is ready, Docker restarts it until it connects
+    env_file:
+      - .env # your secrets (JWT, Cloudinary, CORS_ORIGIN) come from here
+    environment:
+      # these OVERRIDE anything in .env, and are the two values that must be container-correct:
+      - PORT=8000
+      - DB_URL=mongodb://mongo:27017 # "mongo" = the service name above, NOT localhost
+    ports:
+      - "8000:8000"
+    depends_on:
+      - mongo
+    networks:
+      - videotube-net
+
+volumes:
+  mongo_data: # the persistent disk for mongo
+
+networks:
+  videotube-net:
+    driver: bridge # private network where containers find each other by service name

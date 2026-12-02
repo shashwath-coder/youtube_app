@@ -1,0 +1,11 @@
+# don't copy local deps/secrets/git into the image
+node_modules
+npm-debug.log*
+.env
+.env.*
+.git
+.gitignore
+Dockerfile
+docker-compose.yml
+*.md
+public/temp
