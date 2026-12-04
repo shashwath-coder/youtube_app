@@ -42,6 +42,40 @@ export const get_pending_views_map = async (video_ids = []) => {
   return map;
 };
 
+// ---------- cache-aside for video metadata (Layer 2b) ----------
+// key shape: video:<id>:meta   (holds the cached, populated video document as JSON)
+const meta_key = (id) => `video:${id}:meta`;
+const META_TTL_SECONDS = 60; // passive safety-net expiry
+
+// return the cached video object, or null on a miss (cache errors are treated as a miss)
+export const get_cached_video = async (video_id) => {
+  try {
+    const raw = await redis.get(meta_key(video_id));
+    return raw ? JSON.parse(raw) : null;
+  } catch (e) {
+    console.error("get_cached_video failed:", e.message);
+    return null;
+  }
+};
+
+// store the video object as JSON with a TTL
+export const set_cached_video = async (video_id, doc, ttl = META_TTL_SECONDS) => {
+  try {
+    await redis.set(meta_key(video_id), JSON.stringify(doc), "EX", ttl);
+  } catch (e) {
+    console.error("set_cached_video failed:", e.message);
+  }
+};
+
+// active invalidation: delete the cached doc the moment the video changes (like/dislike/edit)
+export const invalidate_video_cache = async (video_id) => {
+  try {
+    await redis.del(meta_key(video_id));
+  } catch (e) {
+    console.error("invalidate_video_cache failed:", e.message);
+  }
+};
+
 // move all pending counts from Redis into Mongo, clearing each counter atomically.
 export const flush_views = async () => {
   const stream = redis.scanStream({ match: view_key("*"), count: 100 });

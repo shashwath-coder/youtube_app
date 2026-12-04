@@ -4,7 +4,7 @@ import { ApiResponse } from "../utils/ApiResponse.js";
 import { Video } from "../models/video.model.js";
 import { upload_on_cloudinary } from "../models/cloudinary.js";
 import mongoose from "mongoose";
-import { register_view, get_pending_views, get_pending_views_map } from "../utils/views.js";
+import { register_view, get_pending_views, get_pending_views_map, get_cached_video, set_cached_video, invalidate_video_cache } from "../utils/views.js";
 
 const upload_video=asyncHandler(async(req,res)=>{
 
@@ -76,24 +76,29 @@ const get_video = asyncHandler(async (req, res) => {
         throw new ApiError(400, "Invalid video ID");
     }
 
-    // Read the video. The view counter is NO LONGER incremented in Mongo here —
-    // views now live in Redis (Layer 2) and are flushed to Mongo periodically.
-    const video = await Video.findById(id)
-        .populate("owner", "username full_name avatar");
-
-    // Check existence before using video.owner (previous bug: used video.owner before null-check)
-    if (!video) {
-        throw new ApiError(404, "Video not found");
-    }
-
-    // Count this view in Redis (fast INCR). This is the single place a view is counted
-    // (the old code counted here AND in stream_video => double-count; now fixed).
+    // Count this view in Redis on EVERY request. This is a WRITE (side-effect), so it
+    // must NOT be cached — otherwise cache-served videos would stop counting views.
     await register_view(id);
 
-    // Safer ownership check using mongoose ObjectId.equals (handles strings/ObjectIds)
+    // ---- cache-aside read of the (stable) video metadata ----
+    let video = await get_cached_video(id); // 1) try Redis first
+    if (!video) {
+        // 2) cache MISS -> read Mongo (with the owner join)
+        const doc = await Video.findById(id)
+            .populate("owner", "username full_name avatar");
+        if (!doc) {
+            throw new ApiError(404, "Video not found");
+        }
+        // 3) populate the cache for the next readers (TTL-bounded)
+        video = doc.toObject();
+        await set_cached_video(id, video);
+    }
+
+    // Ownership check: compare as strings, because a cached owner._id is a plain
+    // string (from JSON), not a mongoose ObjectId, so .equals() wouldn't exist.
     const is_owner =
         req.user && video.owner && video.owner._id
-            ? video.owner._id.equals(req.user._id)
+            ? String(video.owner._id) === String(req.user._id)
             : false;
 
     // If authenticated viewer is NOT the owner, add video to their watch_history:
@@ -132,12 +137,13 @@ const get_video = asyncHandler(async (req, res) => {
         }
     }
 
-    // True total = what's persisted in Mongo + what's still pending in Redis.
+    // Live total = cached/Mongo baseline + what's still pending in Redis.
+    // NOTE: the baseline here is a snapshot, so it can lag by up to the cache TTL
+    // after a flush — an accepted, bounded staleness for view counts.
     const pending = await get_pending_views(id);
-    const video_obj = video.toObject();
-    video_obj.views = (video.views || 0) + pending;
+    video.views = (video.views || 0) + pending;
 
-    return res.status(200).json(new ApiResponse(200, { video: video_obj, is_owner }, "Video fetched"));
+    return res.status(200).json(new ApiResponse(200, { video, is_owner }, "Video fetched"));
 });
 
 const toggle_like=asyncHandler(async(req,res)=>{
@@ -179,6 +185,9 @@ const toggle_like=asyncHandler(async(req,res)=>{
         }
         await Video.findByIdAndUpdate(id,update);
     }
+
+    // like counts changed -> invalidate the cached video so the next read is fresh
+    await invalidate_video_cache(id);
 
     const updated=await Video.findById(id).select("likes_count dislikes_count likes dislikes");
     return res.status(200).json(new ApiResponse(200, { liked: !liked, video: updated }, "Toggled like"));
@@ -222,6 +231,9 @@ const toggle_dislike=asyncHandler(async(req,res)=>{
         }
         await Video.findByIdAndUpdate(id,update);
     }
+
+    // dislike counts changed -> invalidate the cached video so the next read is fresh
+    await invalidate_video_cache(id);
 
     const updated=await Video.findById(id).select("likes_count dislikes_count likes dislikes");
     return res.status(200).json(new ApiResponse(200, { disliked: !disliked, video: updated }, "Toggled like"));
