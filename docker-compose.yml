@@ -5,7 +5,7 @@ services:
     container_name: videotube-mongo
     restart: unless-stopped
     ports:
-      - "27017:27017" # exposed to the host so you can inspect with MongoDB Compass (optional)
+      - "27018:27017" # exposed to the host so you can inspect with MongoDB Compass (optional)
     volumes:
       - mongo_data:/data/db # named volume => data survives container restarts/rebuilds
     networks:
@@ -37,12 +37,13 @@ services:
       - DB_URL=mongodb://mongo:27017 # "mongo" = the service name above, NOT localhost
       - REDIS_URL=redis://redis:6379 # "redis" = the redis service name
     ports:
-      - "8000:8000"
+      - "8000:8000"                  #HOST_PORT:CONTAINER_PORT (host/VM PORT :CONT. PORT)
     depends_on:
       - mongo
       - redis
     networks:
       - videotube-net
+
 
 volumes:
   mongo_data: # the persistent disk for mongo
