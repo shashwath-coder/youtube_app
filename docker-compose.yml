@@ -40,11 +40,10 @@ services:
       - PORT=8000
       - DB_URL=mongodb://mongo:27017 # "mongo" = the service name above, NOT localhost
       - REDIS_URL=redis://redis:6379 # "redis" = the redis service name
-<<<<<<< HEAD
-=======
+
     ports:
       - "8000:8000"                  #HOST_PORT:CONTAINER_PORT (host/VM PORT :CONT. PORT)
->>>>>>> a923e4ec6485b0a749f445e82848ec353f9e99ec
+
     depends_on:
       - mongo
       - redis
