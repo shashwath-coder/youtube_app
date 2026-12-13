@@ -1,0 +1,425 @@
+# VideoTube — System Design Journey & Decision Log
+
+> A running log of how this YouTube-clone backend is being grown, one system-design concept at a time.
+> For each layer: the **problem**, the **concept**, the **decisions** (and *why* that choice beat the alternatives),
+> the **key code**, and the **payoff** (how the decision pays off later).
+>
+> **Clickable links:** file links below are relative paths — in Cursor's markdown preview, click them to open the file.
+> Line numbers are given so you can jump to the exact spot.
+
+---
+
+## How this project works (the method)
+
+- **One concept per iteration.** Add a single system-design idea, redeploy, confirm it works, log the decision. Never bolt on five things at once.
+- **Always stays deployable.** A running system at Layer 3 beats a broken one at Layer 8.
+- **Concept first, then code.** Understand the idea + draw the diagram *before* writing anything (the way Docker "clicked").
+- **Decisions are interview gold.** Each "why did you do X?" entry here is a ready-made interview answer.
+- **Interviews test two separate things:** (1) algorithmic coding (LeetCode-style, separate practice), and (2) system-design + "tell me about a project" — which is what *this* log feeds. You are never asked to recite project code from memory.
+
+---
+
+## Architecture so far
+
+```
+                         ┌──────────► server (replica A) ─┐
+viewer ──► Nginx ────────┤                                 ├──► MongoDB   (source of truth)
+          (Layer 3)      └──────────► server (replica B) ─┘        │
+                                                                    └──► Redis (counters + metadata cache)
+
+actual video/image files live on Cloudinary (already a CDN) — never on our server or in Redis
+```
+
+| Layer | What | Status |
+|---|---|---|
+| 1 | Containerize backend + MongoDB | ✅ done |
+| 2 | Redis view counter (write-behind) | ✅ done |
+| 2b | Cache-aside for video metadata | ✅ done |
+| 3 | Nginx + 2 backend replicas | ✅ done |
+| 4 | MongoDB replication | ⬜ planned |
+| 5 | Self-hosted storage (MinIO/S3) + CDN + transcoding | ⬜ planned |
+| 6 | Queue + dedicated worker (incl. moving the view-flusher here) | ⬜ planned |
+| 7+ | Observability, CI/CD, Kubernetes | ⬜ planned |
+
+### Roadmap (pointwise) — what's implemented & what's next
+
+**✅ Done**
+
+1. **Layer 1 — Containerize backend + MongoDB.** App + Mongo as containers on one private network; data on a named volume; app finds Mongo by service name (`mongodb://mongo:27017`). *Learned: images vs build, volumes, service-name networking, restart policies.*
+2. **Layer 2 — Redis view counter (write-behind).** Views `INCR` in Redis, flushed to Mongo every 30s with an atomic `GETDEL`. *Learned: hot-key bottleneck, write-behind buffer, atomicity, loss-tolerance tradeoff.*
+3. **Layer 2b — Cache-aside for video metadata.** `get_video` checks Redis first (60s TTL); like/dislike actively invalidates the key. *Learned: cache-aside, TTL vs active invalidation, caching reads not writes.*
+4. **Layer 3 — Nginx + 2 backend replicas.** Server scaled to 2 stateless replicas; Nginx reverse-proxy load-balances via Docker DNS + the variable-in-`proxy_pass` trick. *Learned: horizontal scaling, statelessness, reverse proxy, round-robin, L7 vs DNS load balancing.*
+
+**⬜ Next up**
+
+5. **Layer 4 — MongoDB replication (replica set).** Primary + secondaries, auto-failover/elections, optional read-splitting. *Solves: single-DB point of failure. Learn: replication, HA, consistency.* ← **recommended next**
+6. **Layer 5 — Self-hosted storage (MinIO/S3) + CDN + transcoding.** Object storage, presigned URLs, ffmpeg transcode to multiple resolutions, adaptive (HLS/DASH) streaming. *Solves/teaches: the "real" YouTube media pipeline (currently on Cloudinary).*
+7. **Layer 6 — Message queue + dedicated worker.** BullMQ/RabbitMQ + a worker for async jobs (transcoding, emails); move the view-flusher here out of every replica. *Learn: async processing, producer/consumer, retries/decoupling.*
+8. **Layer 7+ — Observability, CI/CD, Kubernetes.** Logs/metrics/dashboards (Prometheus/Grafana), GitHub Actions pipeline, K8s orchestration (auto-scaling, self-healing, rolling deploys).
+
+**🔧 Side fixes (whenever):** JWT refresh bug (`new_refresh_token` is `undefined`) + `this.fullname` typo in `generate_access_token`.
+
+---
+
+## Layer 1 — Containerize the app + MongoDB
+
+**Problem:** the app only ran on a laptop with a hand-started Mongo. Not reproducible, not deployable.
+
+**Concept:** *Stateless app, stateful store.* Two containers on one private network — a disposable app container and a database container whose data must survive on a **named volume**.
+
+### Decisions
+
+| Decision | Options | Best choice | Why |
+|---|---|---|---|
+| How to get MongoDB | build a custom image / use official image | **`image: mongo:7`** | Mongo is a standard product — pull the prebuilt image. Only *your* custom code needs `build:`. |
+| Keep DB data across restarts | in-container / named volume | **named volume** | the container is disposable; a host-managed volume survives `down`/rebuild. |
+| How the app finds Mongo | `localhost` / service name | **`mongodb://mongo:27017`** | inside a Docker network, the **service name** `mongo` resolves via Docker DNS; `localhost` would point the container at itself. |
+| App crashes before Mongo is ready | healthcheck / restart policy | **`restart: unless-stopped`** | `depends_on` only waits for *start*, not *ready*; restart loops the app until Mongo accepts connections. |
+
+### Key code
+
+- [`Dockerfile`](Dockerfile) — builds the backend image; note `RUN mkdir -p public/temp` (multer's temp dir isn't in git) and the missing `start` script we added.
+- [`docker-compose.yml`](docker-compose.yml) — the service-name networking (lines 36–37) and the volume (line 10):
+
+→ open [`docker-compose.yml`](docker-compose.yml) (line 37)
+
+```yaml
+      - DB_URL=mongodb://mongo:27017 # "mongo" = the service name above, NOT localhost
+```
+
+**Payoff:** service-name networking + externalized state is the foundation that makes Layer 3 (replicas) possible at all.
+
+---
+
+## Layer 2 — Redis view counter (write-behind)
+
+**Problem:** every single view wrote to MongoDB (`$inc:{views:1}`), *and* it was counted in two places (double-count bug). A viral video = thousands of writes/sec to one document → a classic **hot-key bottleneck**.
+
+**Concept:** *Write-behind counter.* Count views in Redis (in-memory `INCR`, ~microseconds), and **flush** the totals to Mongo periodically (one batched write instead of thousands).
+
+### Decisions
+
+| Decision | Options | Best choice | Why |
+|---|---|---|---|
+| Redis in compose | build / official image | **`image: redis:7`** | same logic as Mongo — standard product. |
+| Reset the counter on flush without losing mid-flush views | `GET` then `SET 0` / `DEL` first / **atomic `GETDEL`** | **`GETDEL`** | reads *and* clears in one atomic step; views arriving during the flush land on a fresh key from 0 → **zero lost views**. `GET`+`SET` has a race; `DEL` first throws the value away. |
+| Where to count a view | both `get_video` & `stream_video` / once | **once, in `get_video`** | fixes the old double-count. |
+
+### Key code — [`src/utils/views.js`](src/utils/views.js)
+
+The in-memory counter — open [`src/utils/views.js`](src/utils/views.js) (lines 11–17):
+
+```js
+export const register_view = async (video_id) => {
+  try {
+    await redis.incr(view_key(video_id));
+  } catch (e) {
+    console.error("register_view failed:", e.message);
+  }
+};
+```
+
+The atomic flush — open [`src/utils/views.js`](src/utils/views.js) (lines 85–93):
+
+```js
+        // GETDEL = read the value AND delete it in ONE atomic step.
+        // This is the fix for option-C: any view that arrives during the flush
+        // lands on a fresh key starting at 0, so no views are ever lost.
+        const count_str = await redis.getdel(key);
+        const count = count_str ? parseInt(count_str, 10) : 0;
+        if (!count) continue;
+
+        const id = key.slice(PREFIX.length, key.length - SUFFIX.length);
+        await Video.findByIdAndUpdate(id, { $inc: { views: count } });
+```
+
+Read total = Mongo baseline + Redis pending (so users see the right number even before a flush).
+
+**Tradeoff (and why it's fine):** if Redis dies before a flush, you lose up to ~30s of view counts. **Acceptable for views** (nobody's harmed). **NOT acceptable for payments** — money needs durability + ACID, so that same pattern would be wrong there.
+
+**Payoff:** putting the counter in Redis (shared, external) is *exactly* what makes horizontal scaling work in Layer 3. See the contrast at the bottom of Layer 3.
+
+---
+
+## Layer 2b — Cache-aside for video metadata
+
+**Problem:** `get_video` hit Mongo (`findById` + an owner **join**) on every view, even though title/thumbnail/owner rarely change.
+
+**Concept:** *Cache-aside.* Check Redis first → **hit** returns instantly (Mongo skipped) → **miss** reads Mongo, stores the doc in Redis with a TTL, returns it.
+
+### Decisions
+
+| Decision | Options | Best choice | Why |
+|---|---|---|---|
+| Still count a view on a cache HIT? | skip it / only on miss / **always** | **always `register_view`** | **cache the READ, never the WRITE/side-effect.** Skipping it would make popular (always-cached) videos stop counting views. |
+| Keep the cached snapshot fresh | no TTL / long TTL / **short TTL + invalidate on change** | **short TTL (60s) + delete key on like/dislike** | TTL = passive safety net; active invalidation = instant freshness when something actually changes. |
+
+### Key code — [`src/utils/views.js`](src/utils/views.js) + [`src/controllers/video.controllers.js`](src/controllers/video.controllers.js)
+
+Cache write stores the doc as **JSON** (Redis values are strings) with a TTL — open [`src/utils/views.js`](src/utils/views.js) (lines 62–68):
+
+```js
+export const set_cached_video = async (video_id, doc, ttl = META_TTL_SECONDS) => {
+  try {
+    await redis.set(meta_key(video_id), JSON.stringify(doc), "EX", ttl);
+  } catch (e) {
+    console.error("set_cached_video failed:", e.message);
+  }
+};
+```
+
+Active invalidation runs in `toggle_like` / `toggle_dislike` via `invalidate_video_cache(id)` (lines 70–77 of `views.js`).
+
+**Clarification that tripped us up:** what's cached is the **metadata record as JSON** (title, URLs, counts, owner) — *not* the mp4. The real video file lives on Cloudinary; Mongo only stores a URL string to it. You'd **never** cache an mp4 in Redis (it's RAM, for tiny values) — big files are a **CDN's** job (Layer 5).
+
+**Tradeoff:** the cached `views` baseline can lag by up to the TTL after a flush — accepted, bounded staleness for a view count.
+
+---
+
+## Layer 3 — Nginx + 2 backend replicas
+
+**Problem:** one backend container has a ceiling (CPU/memory). To handle more traffic you need multiple copies.
+
+**Concept:** *Horizontal scaling + load balancer.* Run several identical backend **replicas**; **Nginx** sits in front and spreads requests across them (round-robin).
+
+Round robin load balancing is a traffic-distribution method that sends incoming client requests to a pool of servers in a repeating, sequential loop. For example, with three servers (A, B, and C), request 1 goes to A, request 2 goes to B, request 3 goes to C, and request 4 loops back to A.
+
+How It Works & Common Variants
+
+• Standard Round Robin: Treats every server equally in a fixed rotation, making it easy to set up and predictable when servers have similar specs and uniform workloads.
+• Weighted Round Robin: Assigns higher weights to stronger servers so they get a larger share of requests in the rotation.
+• Round Robin DNS: Uses DNS records to cycle through multiple IP addresses for a domain across different DNS queries instead of relying solely on a central load balancer.
+• Sticky Sessions (Session Persistence): Routes a user's first request via round robin, then keeps sending follow-up requests from that user to the same server until the session expires.
+
+Usage Examples & Trade-offs
+
+• Where it shines: Web and API clusters with identical hardware or containers, stateless microservices, and straightforward traffic spikes where requests take roughly the same time to process.
+• Where it falls short: Because it ignores active connections, CPU load, or slow response times, a server handling heavy or long-running tasks can still get bogged down. For uneven workloads or varying response speeds, teams often compare it with GeeksforGeeks' Load Balancing Algorithms guide or explore F5's Round-Robin Load Balancing overview.
+
+
+### Decisions
+
+| Decision | Options | Best choice | Why |
+|---|---|---|---|
+| Why is it safe to send a user's requests to any replica? | sticky sessions / Mongo copies into memory / **statelessness** | **statelessness** | identity is in the **JWT**; shared state (views, cache) is in **Redis/Mongo**; nothing unique lives in a replica's memory, so any replica can serve any request. |
+| The view-flusher runs in every replica | leave it / env-flag one replica / dedicated worker | **leave it for now** (move to a worker in Layer 6) | `GETDEL` is atomic → no double-count even with N flushers; only downside is redundant scanning, negligible at this scale. Alternatives: env flag, Redis distributed lock (leader election), or a dedicated worker (cleanest, Layer 6). |
+
+### The payoff — *this is the whole point of Layers 2 & 2b*
+
+> **Contrast:** if you'd kept the view counter as a plain JavaScript variable in memory, 2 replicas would have **2 separate counters → totally broken.** Putting it in Redis is *exactly* what lets you scale now. That's the payoff landing.
+
+The same is true of auth: because identity rides in the **stateless JWT** (not a server-side session), any replica can verify any request — no sticky sessions needed. Decisions made "for cleanliness" three layers ago are what make horizontal scaling a config change instead of a rewrite.
+
+### Key code
+
+- [`nginx.conf`](nginx.conf) — the load balancer. The important trick: a **variable** in `proxy_pass` + Docker's DNS `resolver 127.0.0.11` forces per-request resolution so traffic actually spreads across replicas. Also `client_max_body_size 250m` so large video uploads aren't rejected with 413.
+
+```nginx
+location / {
+  set $backend server;              # the compose service name
+  proxy_pass http://$backend:8000;  # variable => runtime DNS => round-robin across replicas
+}
+```
+
+- [`docker-compose.yml`](docker-compose.yml) — the `server` service dropped its `container_name` + host `ports` (replicas can't share those), gained `deploy.replicas: 2`, and `nginx` is now the only service published to the host (`8080:80`). New entry point: **`http://localhost:8080`**.
+
+**Run it:** `docker compose up --build --scale server=2` → hit `http://localhost:8080`. Watch logs: requests alternate between `server-1` and `server-2`, proving the load balancing + statelessness.
+
+---
+
+## Cross-cutting concepts & clarifications (things we dug into)
+
+- **JWT flow (stateless auth):** login issues a short-lived **access token** + long-lived **refresh token** (set as `httpOnly` cookies); `verify_jwt` middleware verifies the access token on each request and sets `req.user`; refresh uses a DB-stored refresh token so it can be revoked (logout). See [`src/middlewares/auth.middleware.js`](src/middlewares/auth.middleware.js) and [`src/models/user.model.js`](src/models/user.model.js). *(Known bug to fix: the refresh handler destructures `new_refresh_token`, but the helper returns `refresh_token` → it's `undefined`.)*
+- **Redis key–value:** the key is the whole string `video:<id>:views`; the value is the number. The `id` is just glued into the key to make it unique. `view_key()` in [`src/utils/views.js`](src/utils/views.js) builds the key; `INCR` manages the value.
+- **`scanStream` ≠ Redis Streams.** It's an **ioredis helper** that runs the Redis **`SCAN`** command as a Node stream (incremental, non-blocking key iteration). We use it instead of `KEYS` because `KEYS` blocks the whole server. Nothing to do with `XREAD`/Streams.
+- **Cloudinary is already a CDN.** Its delivery URLs are edge-cached globally, so "calling Cloudinary" isn't hitting one far-away box every time. Self-hosting storage + our own CDN is a *learning* layer (Layer 5), not a current need.
+- **How `get_video` is called:** nothing calls it directly — Express routes it. [`src/app.js`](src/app.js) mounts the router at `/api/v1/videos`; [`src/routes/video.routes.js`](src/routes/video.routes.js) maps `GET /:id` → `verify_jwt` → `get_video`. Full URL: `GET /api/v1/videos/:id`.
+
+---
+
+## Deployment & hosting — the decision (and why local wins for now)
+
+**Goal:** get real deployment experience for the resume, cheaply, with no big upfront payment.
+
+**Options explored (and why each was dropped):**
+
+| Option | What it is | Verdict |
+|---|---|---|
+| Oracle Cloud Always Free | free always-on VM (1 GB micro shape) | **too slow** to actually use |
+| AWS Lightsail 512 MB | cheap VPS | **too little RAM** — the 5-container stack needs ~1–1.5 GB; 512 MB needs swap and still thrashes |
+| Hetzner CX22 (4 GB, ~₹350/mo) | best value VPS | great specs, but needs a **$25 prepaid deposit** → rejected |
+| Cloudflare Tunnel | a **secure pipe**, *not* a server | free public URL, but the app still runs on **your laptop** → dies when the laptop sleeps/off |
+| Managed-split (Atlas + Upstash + free app host) | DB/cache on free managed tiers | good resume line; keep as a future option |
+| **Run locally with Docker Compose** | your laptop *is* the computer | ✅ **chosen for now** |
+
+**Key concept — Cloudflare Tunnel ≠ VPS.** A VPS is a *rented, always-on computer* in a datacenter. A tunnel is just a relay from a machine you already own; it gives **no compute/RAM** of its own. Great for an on-demand demo link, not a substitute for a server.
+
+**The decision: run the whole stack locally.** Docker doesn't care whether it runs in a datacenter or on your desk — the commands and the experience are **identical**. A VPS only adds *"publicly reachable + always-on,"* neither of which is needed just to **learn** the concepts or to **put the project on a resume**. Everything you'd say in an interview ("I containerized a multi-service app — Mongo, Redis, scaled Node replicas behind an Nginx load balancer") is **100% true running locally**.
+
+**Future upgrades (optional, no rewrite needed thanks to statelessness):**
+- **Public demo on demand:** add a **Cloudflare Tunnel** over the running local stack → free public link.
+- **Student?** GitHub Student Pack → **DigitalOcean $200 credit** = a 2 GB droplet free for ~16 months (the "real VPS" story, zero deposit).
+- **Managed-split:** point `DB_URL`/`REDIS_URL` at **MongoDB Atlas** (free) + **Upstash Redis** (free) → adds a managed-services line and shrinks local RAM needs.
+
+---
+
+## Running it locally (the daily loop)
+
+```powershell
+cd youtube-clone\youtube_app
+copy .env.example .env      # first time only — then fill in real JWT + Cloudinary values
+docker compose build        # first time / after code changes
+docker compose up -d         # start the whole stack in the background
+#   -> open http://localhost:8080   (Nginx is the only entry point)
+docker compose down          # stop; DATA IS KEPT in the named volumes
+docker compose down -v       # stop AND wipe mongo_data + redis_data
+```
+
+> RAM note: the 5 containers want ~1–1.5 GB. On 8 GB+ you're fine. If tight, set `deploy.replicas: 2 → 1` in [`docker-compose.yml`](docker-compose.yml) and it still demonstrates the full pipeline.
+
+---
+
+## Operational gotchas (hit these in real life)
+
+### 1. Two MongoDBs fighting over port 27017
+
+**Symptom:** MongoDB Compass at `mongodb://localhost:27017` shows *different / stale* data than the app actually has.
+
+**Cause:** a **native Windows `mongod`** service already owned host port **27017**, so Compass was talking to *that*, while the app (inside Docker) writes to the **container** mongo over the private network (`mongodb://mongo:27017`). The real data lives in the Docker **`mongo_data` named volume** — never on the host port.
+
+**Fix — Option C (chosen): remap the host port** so the two can coexist:
+```yaml
+# docker-compose.yml, mongo service
+ports:
+  - "27018:27017"   # host 27018 -> container 27017
+```
+Then connect Compass to **`mongodb://localhost:27018`** → the real Docker data. (Alternative: `Stop-Service MongoDB` and keep 27017.)
+
+**Source of truth, ignores host ports entirely:**
+```powershell
+docker exec -it videotube-mongo mongosh
+> use videotube
+> db.videos.countDocuments()
+```
+
+> ❗ **Never "fix" a viewing mismatch by deleting collections.** The data isn't lost — Compass was just pointed at the wrong `mongod`.
+
+### 2. Applying a `docker-compose.yml` change (rebuild vs restart vs up)
+
+A port mapping is **runtime container config, not part of the image**, so:
+
+| Command | Picks up the compose change? | Rebuild image? |
+|---|---|---|
+| `docker compose build` | n/a | yes, but **not needed** for a port change |
+| `docker compose restart` | ❌ **no** — reuses the old container config | no |
+| `docker compose up -d` | ✅ **yes** — recreates only the changed container | only if `build` context changed |
+
+So after editing a port: just `docker compose up -d` (not `restart`). The data volume is untouched by a recreate.
+
+---
+
+## Exploring the new infra (hands-on inspection)
+
+### Redis — the view counter + metadata cache
+```powershell
+docker exec -it videotube-redis redis-cli
+```
+```redis
+KEYS video:*                 # all our keys
+GET  video:<id>:views        # hot counter (a number) — climbs instantly on each view
+GET  video:<id>:meta         # cached video doc (JSON) — present after first open
+TTL  video:<id>:meta         # countdown to the 60s passive expiry (-2 = gone)
+MONITOR                      # LIVE feed of every command — click around the app and watch INCR/GET/SET/DEL
+```
+
+**Watch write-behind end-to-end:** open a video a few times → `GET …:views` climbs, but Mongo's `views` field is unchanged (buffered in Redis). Wait ~30s (the flusher) → the Redis key **disappears** (atomic `GETDEL`) and Mongo's `views` **jumps** by exactly that amount (`$inc`).
+
+**Watch cache-aside:** first open of a video = **miss** (Mongo queried, `…:meta` set); open again within 60s = **hit** (served from Redis). **Like/dislike** the video → `…:meta` is **deleted** (active invalidation), so the next read rebuilds it fresh.
+
+### Mongo — the source of truth
+```powershell
+docker exec -it videotube-mongo mongosh
+> use videotube
+> show collections          # users, videos, likes, comments, ...
+> db.videos.find().limit(1)
+```
+
+---
+
+## Concept clarifications (Q&A we worked through — revision notes)
+
+Short answers to the exact confusions that came up while exploring. Read these when a concept feels fuzzy again.
+
+### 1. "Buffer" vs "cache" — why views are *flushed* but metadata is just *deleted*
+The deciding question: **if this Redis key vanished, is any data lost?**
+
+| | View counter `…:views` | Meta cache `…:meta` |
+|---|---|---|
+| Where the data is *born* | **in Redis** (the `INCR`s) | **in Mongo** (Redis holds a copy) |
+| Does Mongo already have it? | ❌ not until flushed | ✅ always (source of truth) |
+| Just `DEL` the key → | 💥 views **lost** | 😎 nothing lost |
+| So it leaves Redis via | **flush = `GETDEL`** (move it to Mongo first) | **plain delete** (TTL or invalidation) |
+
+- **View counter = a write buffer.** New data lives in Redis → must be *moved* to Mongo (`GETDEL` = read + write to Mongo + clear) or it's gone.
+- **Meta cache = a disposable read copy.** The real doc is permanently in Mongo → deleting the copy loses nothing → nothing to flush.
+
+> One-liner: *view counter is a write buffer (flush it); meta cache is a read copy (drop it).*
+
+### 2. The meta cache does NOT live forever
+It leaves Redis two ways: **passive TTL** (auto-expires after `META_TTL_SECONDS = 60`) or **active invalidation** (deleted immediately on like/dislike). Next `get_video` rebuilds it from Mongo. It's short-lived, never permanent.
+
+### 3. Invalidation = *delete*, not *update* (cache-aside, lazy rebuild)
+On like/dislike we **delete** the cached copy — we do **not** write a fresh one. The fresh copy is rebuilt **lazily on the next read**:
+1. Like → Mongo updated → `invalidate_video_cache(id)` → `DEL video:<id>:meta`.
+2. Next `get_video` → cache **miss** → read Mongo (now updated) → re-cache.
+3. The view after that → cache **hit** with fresh data.
+
+`redis.del` on a **missing key is a harmless no-op** (returns `0`, no error) — that's why we never need the key to already exist. This is the **cache-aside / invalidation** pattern; the alternative (**write-through** = push a fresh copy on every write) is valid too but riskier (can cache half-updated objects, races) and wastes work if nobody reads the video again. We chose "delete + rebuild on demand."
+
+### 4. Likes/dislikes are stored in **Mongo**, not Redis
+Redis's *only* role in a like/dislike is deleting the stale `…:meta` copy. The durable, relational data (`likes`/`dislikes` arrays + `likes_count`/`dislikes_count`) lives in Mongo — because it must be durable and is used for "did *I* like this?" checks. (Contrast: the view counter went to Redis precisely because it's high-frequency and loss-tolerant.)
+
+### 5. `MONITOR` shows **commands received**, not **data changed**
+Hitting like always prints `"DEL" "video:<id>:meta"` in `MONITOR` even if the key wasn't there — because the app *unconditionally sends* the `DEL`. `MONITOR` logs what Redis was *asked* to do, not whether anything changed. The `0` (nothing deleted) vs `1` (deleted) return value isn't shown by `MONITOR`. (And usually the key *was* there, since opening the video cached it first.)
+
+---
+
+## Interview one-liners (the payoffs, condensed)
+
+- "Views wrote to Mongo on every playback — a hot-key bottleneck. I moved the counter to Redis and flush to Mongo every 30s with an atomic `GETDEL`, so no views are lost mid-flush."
+- "`get_video` joined to users on every view, so I added cache-aside in Redis with a 60s TTL and active invalidation on like/dislike."
+- "Because identity is in the JWT and shared state is in Redis/Mongo, the app is stateless — so scaling to N replicas behind Nginx was a config change, not a rewrite."
+- "A view-count can lose ~30s on a Redis crash, which is fine; I'd never use write-behind for payments because money needs durability."
+- "The stack is fully containerized with Docker Compose, so it runs identically on my laptop or any VPS — the only difference is a public IP, not the architecture."
+- "I debugged a port clash where a native MongoDB and the containerized one both wanted 27017 — the app was writing to the Docker volume while Compass read the native server; I remapped the host port to 27018 to disambiguate."
+
+---
+
+*Keep appending a section per layer as you build. This file is your architecture story — update it the moment a decision is made, while the reasoning is fresh.*
+
+
+The full path of one request
+
+browser
+  │  http://localhost:8080
+  ▼
+host port 8080  ──(docker "8080:80")──►  nginx container, port 80   ← Nginx is listening here
+                                             │  proxy_pass http://server:8000
+                                             ▼
+                                   server replica (1 or 2), port 8000   ← your Node app
+                                             │
+                                   ┌─────────┴──────────┐
+                                   ▼                    ▼
+                         mongo container:27017   redis container:6379
+
+
+
+At docker compose up, the 2 server replicas start, then nginx. Nginx listens on port 80 (published to your host as 8080). When a request hits it, Nginx resolves the name server via Docker's built-in DNS at 127.0.0.11 (which it re-checks every 10s), and because the name is in a variable, it re-resolves per request and round-robins across the replicas' IPs. It then forwards the request out to the chosen replica on port 8000 (proxy_pass), adding X-Real-IP/X-Forwarded-For/etc. so the backend still knows the original client. A proxy_read_timeout of 300s (up from the 60s default) gives big uploads/streams room to finish.
+
+
+Docker's resolver is a lookup service (name → IPs); it never moves traffic. Nginx is the reachable front door that actually receives the user's request, picks a replica (using the resolver's answer), and relays the traffic — plus it adds health-awareness, headers, timeouts, and size limits that raw DNS can't. The phone book can't connect your call; the receptionist does.
+Docker's DNS rotates the order of the IPs it returns on each lookup (that's "DNS round-robin").
+
+
+
+Docker runs one embedded DNS server, reachable from every container at 127.0.0.11. Its job: translate names → IPs — your service names to their container IPs (and forward external names to the real internet DNS). That single mechanism is what powers both mongodb://mongo:27017 and Nginx finding the server replicas.

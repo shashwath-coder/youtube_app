@@ -24,11 +24,15 @@ services:
     networks:
       - videotube-net
 
-  # ---- stateless app: your Node/Express backend ----
+  # ---- stateless app: your Node/Express backend (now horizontally scaled) ----
   server:
     build: . # build the Dockerfile in this folder
-    container_name: videotube-server
-    restart: unless-stopped # if it exits before mongo is ready, Docker restarts it until it connects
+    restart: unless-stopped
+    # NOTE: no container_name and no host "ports" mapping anymore — multiple replicas
+    # can't share one fixed name or bind the same host port. Only Nginx faces the host;
+    # it load-balances across these replicas over the internal network.
+    expose:
+      - "8000" # internal-only port, reachable by other containers on videotube-net
     env_file:
       - .env # your secrets (JWT, Cloudinary, CORS_ORIGIN) come from here
     environment:
@@ -36,11 +40,25 @@ services:
       - PORT=8000
       - DB_URL=mongodb://mongo:27017 # "mongo" = the service name above, NOT localhost
       - REDIS_URL=redis://redis:6379 # "redis" = the redis service name
-    ports:
-      - "8000:8000"
     depends_on:
       - mongo
       - redis
+    deploy:
+      replicas: 2 # run 2 identical backend instances (or: docker compose up --scale server=2)
+    networks:
+      - videotube-net
+
+  # ---- load balancer / reverse proxy: Nginx ----
+  nginx:
+    image: nginx:1.27-alpine
+    container_name: videotube-nginx
+    restart: unless-stopped
+    ports:
+      - "8080:80" # the ONLY entry point now -> http://localhost:8080
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro # our load-balancer config, mounted read-only
+    depends_on:
+      - server
     networks:
       - videotube-net
 
