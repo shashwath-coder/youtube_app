@@ -328,13 +328,17 @@ const search_videos = asyncHandler(async (req, res) => {
   // sorting: default recent, allow 'views' for popularity
   const sortBy = req.query.sort === "views" ? { views: -1 } : { createdAt: -1 };
 
+  // Layer 4, Decision 2: this is a heavy, staleness-tolerant list query, so we read it
+  // from a SECONDARY (secondaryPreferred = use a secondary if one's up, else fall back to
+  // the primary). get_video + like-checks stay on the primary to avoid read-your-own-writes.
   const [items, total] = await Promise.all([
     Video.find(filter)
+      .read("secondaryPreferred")
       .sort(sortBy)
       .skip(skip)
       .limit(limit)
       .populate("owner", "username full_name avatar"),
-    Video.countDocuments(filter)
+    Video.countDocuments(filter).read("secondaryPreferred")
   ]);
 
   // add Redis-pending views to each item so list totals match the single-video view

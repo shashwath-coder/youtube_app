@@ -22,10 +22,11 @@
 ## Architecture so far
 
 ```
-                         ┌──────────► server (replica A) ─┐
-viewer ──► Nginx ────────┤                                 ├──► MongoDB   (source of truth)
-          (Layer 3)      └──────────► server (replica B) ─┘        │
-                                                                    └──► Redis (counters + metadata cache)
+                         ┌────► server (replica A) ─┐
+viewer ──► Nginx ────────┤                           ├──┬──► MongoDB replica set "rs0" (Layer 4):
+          (Layer 3)      └────► server (replica B) ─┘   │       PRIMARY ──► SECONDARY 1
+                                                        │               └─► SECONDARY 2   (auto-failover)
+                                                        └──► Redis (counters + metadata cache)
 
 actual video/image files live on Cloudinary (already a CDN) — never on our server or in Redis
 ```
@@ -36,7 +37,7 @@ actual video/image files live on Cloudinary (already a CDN) — never on our ser
 | 2 | Redis view counter (write-behind) | ✅ done |
 | 2b | Cache-aside for video metadata | ✅ done |
 | 3 | Nginx + 2 backend replicas | ✅ done |
-| 4 | MongoDB replication | ⬜ planned |
+| 4 | MongoDB replication (3-node replica set) | ✅ done |
 | 5 | Self-hosted storage (MinIO/S3) + CDN + transcoding | ⬜ planned |
 | 6 | Queue + dedicated worker (incl. moving the view-flusher here) | ⬜ planned |
 | 7+ | Observability, CI/CD, Kubernetes | ⬜ planned |
@@ -49,11 +50,11 @@ actual video/image files live on Cloudinary (already a CDN) — never on our ser
 2. **Layer 2 — Redis view counter (write-behind).** Views `INCR` in Redis, flushed to Mongo every 30s with an atomic `GETDEL`. *Learned: hot-key bottleneck, write-behind buffer, atomicity, loss-tolerance tradeoff.*
 3. **Layer 2b — Cache-aside for video metadata.** `get_video` checks Redis first (60s TTL); like/dislike actively invalidates the key. *Learned: cache-aside, TTL vs active invalidation, caching reads not writes.*
 4. **Layer 3 — Nginx + 2 backend replicas.** Server scaled to 2 stateless replicas; Nginx reverse-proxy load-balances via Docker DNS + the variable-in-`proxy_pass` trick. *Learned: horizontal scaling, statelessness, reverse proxy, round-robin, L7 vs DNS load balancing.*
+5. **Layer 4 — MongoDB replication (3-node replica set).** Primary + 2 secondaries with auto-failover/elections; `search_videos` reads routed to a secondary; `w:majority` for likes/uploads, `w:1` for the view-flush. *Learned: replication, oplog, elections/majority, read preference, write concern.*
 
 **⬜ Next up**
 
-5. **Layer 4 — MongoDB replication (replica set).** Primary + secondaries, auto-failover/elections, optional read-splitting. *Solves: single-DB point of failure. Learn: replication, HA, consistency.* ← **recommended next**
-6. **Layer 5 — Self-hosted storage (MinIO/S3) + CDN + transcoding.** Object storage, presigned URLs, ffmpeg transcode to multiple resolutions, adaptive (HLS/DASH) streaming. *Solves/teaches: the "real" YouTube media pipeline (currently on Cloudinary).*
+6. **Layer 5 — Self-hosted storage (MinIO/S3) + CDN + transcoding.** Object storage, presigned URLs, ffmpeg transcode to multiple resolutions, adaptive (HLS/DASH) streaming. *Solves/teaches: the "real" YouTube media pipeline (currently on Cloudinary).* ← **recommended next**
 7. **Layer 6 — Message queue + dedicated worker.** BullMQ/RabbitMQ + a worker for async jobs (transcoding, emails); move the view-flusher here out of every replica. *Learn: async processing, producer/consumer, retries/decoupling.*
 8. **Layer 7+ — Observability, CI/CD, Kubernetes.** Logs/metrics/dashboards (Prometheus/Grafana), GitHub Actions pipeline, K8s orchestration (auto-scaling, self-healing, rolling deploys).
 
@@ -224,6 +225,65 @@ location / {
 - [`docker-compose.yml`](docker-compose.yml) — the `server` service dropped its `container_name` + host `ports` (replicas can't share those), gained `deploy.replicas: 2`, and `nginx` is now the only service published to the host (`8080:80`). New entry point: **`http://localhost:8080`**.
 
 **Run it:** `docker compose up --build --scale server=2` → hit `http://localhost:8080`. Watch logs: requests alternate between `server-1` and `server-2`, proving the load balancing + statelessness.
+
+---
+
+## Layer 4 — MongoDB replication (3-node replica set)
+
+**Problem:** there was **one** Mongo. A single point of failure — if it crashed/corrupted, the whole app was down, and every read+write hit that one node.
+
+**Concept:** *Replica set.* A group of `mongod` nodes holding the **same** data. One **PRIMARY** takes all writes; **SECONDARIES** continuously copy the primary's **oplog** to stay in sync (asynchronously → small **replication lag**). If the primary dies, the survivors hold an **election** and promote a secondary automatically (**high availability**). A majority of votes is required to elect, which is why the count is **odd (3)**: one node can die and the other two still form a majority. (Replication = *copy* the data for availability; **not** sharding, which *splits* data for storage/write scaling.)
+
+### Decisions
+
+| Decision | Options | Best choice | Why |
+|---|---|---|---|
+| Topology | 3 data nodes / Primary+Secondary+**Arbiter** / 2 nodes | **3 data-bearing nodes** | odd number → survives 1 failure; MongoDB discourages arbiters (an arbiter can't satisfy `w:majority` when a data node is down). Cost: ~3× Mongo RAM (fine on a laptop). |
+| Read routing | all primary / **search→secondary, rest→primary** / all secondary | **only `search_videos` → `secondaryPreferred`** | keeps `get_video` + like-checks on the primary to avoid **read-your-own-writes** staleness; offloads the heavy, staleness-tolerant list query to a secondary. `secondaryPreferred` falls back to primary if no secondary is up. |
+| Write concern | all `w:majority` / **mixed** / all `w:1` | **`w:majority` default, `w:1` for the view-flush** | likes/uploads are durable user-facing facts → must survive a failover (`w:majority`); views are approximate + loss-tolerant → skip the majority-ack latency (`w:1`). Same loss-tolerance logic as Layer 2. |
+
+### Key code
+
+- [`docker-compose.yml`](docker-compose.yml) — three `mongod --replSet rs0` services (`mongo1/2/3`) + a one-shot **`mongo-init`** that runs `rs.initiate()` once (idempotent). `mongo1` reuses the existing `mongo_data` volume, so your current data becomes the primary's data. `server` now waits on `mongo-init` via `condition: service_completed_successfully`.
+
+- **Connection string** points at all members + the set name; the driver finds the primary and follows failovers:
+```yaml
+      - DB_URL=mongodb://mongo1:27017,mongo2:27017,mongo3:27017/?replicaSet=rs0
+```
+
+- [`src/db/index.js`](src/db/index.js) — DB name moved to the `dbName` option (so the `?replicaSet=rs0` query still parses), default `writeConcern: { w: "majority" }`:
+```js
+await mongoose.connect(process.env.DB_URL, {
+  dbName: DB_NAME,
+  writeConcern: { w: "majority" },
+});
+```
+
+- [`src/controllers/video.controllers.js`](src/controllers/video.controllers.js) — `search_videos` reads from a secondary:
+```js
+Video.find(filter).read("secondaryPreferred") ...
+Video.countDocuments(filter).read("secondaryPreferred")
+```
+
+- [`src/utils/views.js`](src/utils/views.js) — the flusher overrides to fast `w:1`:
+```js
+await Video.findByIdAndUpdate(id, { $inc: { views: count } }, { writeConcern: { w: 1 } });
+```
+
+### See the payoff — the failover demo
+```powershell
+docker compose up -d --build
+# find who's primary, then kill it:
+docker exec -it videotube-mongo1 mongosh --quiet --eval "rs.status().members.map(m => m.name + ' : ' + m.stateStr)"
+docker stop videotube-mongo1        # kill the primary
+# within a few seconds a secondary is elected; the app keeps serving:
+docker exec -it videotube-mongo2 mongosh --quiet --eval "rs.status().members.map(m => m.name + ' : ' + m.stateStr)"
+docker start videotube-mongo1       # it rejoins as a secondary
+```
+
+**Payoff:** the app survives a database node dying — no manual intervention, no downtime. Combined with Layer 3's stateless replicas, you now have a **fully highly-available stack** (app tier *and* data tier). And again it was mostly config: the Mongo driver handles primary discovery + failover, so the app code barely changed.
+
+> ⚠️ **Compass note:** connect to a single node with `mongodb://localhost:27018/?directConnection=true` (without `directConnection`, Compass tries to reach `mongo2`/`mongo3` by their internal Docker names, which don't resolve from your host).
 
 ---
 

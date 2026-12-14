@@ -90,7 +90,13 @@ export const flush_views = async () => {
         if (!count) continue;
 
         const id = key.slice(PREFIX.length, key.length - SUFFIX.length);
-        await Video.findByIdAndUpdate(id, { $inc: { views: count } });
+        // Layer 4, Decision 3: views are approximate + loss-tolerant, so override the
+        // default w:"majority" with a fast w:1 (only the primary must ack this batch $inc).
+        await Video.findByIdAndUpdate(
+          id,
+          { $inc: { views: count } },
+          { writeConcern: { w: 1 } }
+        );
       } catch (e) {
         console.error("flush_views failed for", key, e.message);
       }

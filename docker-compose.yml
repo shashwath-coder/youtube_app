@@ -1,15 +1,64 @@
 services:
-  # ---- stateful store: MongoDB ----
-  mongo:
+  # ---- stateful store: MongoDB REPLICA SET "rs0" (Layer 4) ----
+  # 3 data-bearing nodes: one PRIMARY (takes writes) + two SECONDARIES (live copies
+  # kept in sync via the oplog). If the primary dies, the survivors elect a new one.
+  mongo1:
     image: mongo:7
-    container_name: videotube-mongo
+    container_name: videotube-mongo1
     restart: unless-stopped
+    command: ["mongod", "--replSet", "rs0", "--bind_ip_all"] # join set rs0, listen on all interfaces
     ports:
-      - "27018:27017" # exposed to the host so you can inspect with MongoDB Compass (optional)
+      - "27018:27017" # host access for Compass -> mongodb://localhost:27018/?directConnection=true
     volumes:
-      - mongo_data:/data/db # named volume => data survives container restarts/rebuilds
+      - mongo_data:/data/db # REUSES your existing data volume -> becomes the primary's data
     networks:
       - videotube-net
+
+  mongo2:
+    image: mongo:7
+    container_name: videotube-mongo2
+    restart: unless-stopped
+    command: ["mongod", "--replSet", "rs0", "--bind_ip_all"]
+    volumes:
+      - mongo2_data:/data/db
+    networks:
+      - videotube-net
+
+  mongo3:
+    image: mongo:7
+    container_name: videotube-mongo3
+    restart: unless-stopped
+    command: ["mongod", "--replSet", "rs0", "--bind_ip_all"]
+    volumes:
+      - mongo3_data:/data/db
+    networks:
+      - videotube-net
+
+  # one-shot helper: forms the replica set exactly once (idempotent), then exits.
+  # mongo1 gets priority 2 so it is the preferred primary (handy for Compass on 27018).
+  mongo-init:
+    image: mongo:7
+    container_name: videotube-mongo-init
+    restart: "no"
+    depends_on:
+      - mongo1
+      - mongo2
+      - mongo3
+    networks:
+      - videotube-net
+    entrypoint:
+      - bash
+      - -c
+      - |
+        echo "waiting for mongo1 to answer...";
+        until mongosh --host mongo1:27017 --quiet --eval 'db.adminCommand({ ping: 1 })' >/dev/null 2>&1; do sleep 2; done;
+        if mongosh --host mongo1:27017 --quiet --eval 'rs.status().ok' >/dev/null 2>&1; then
+          echo "replica set already initialized - nothing to do";
+        else
+          echo "initiating replica set rs0...";
+          mongosh --host mongo1:27017 --quiet --eval 'rs.initiate({ _id: "rs0", members: [ { _id: 0, host: "mongo1:27017", priority: 2 }, { _id: 1, host: "mongo2:27017", priority: 1 }, { _id: 2, host: "mongo3:27017", priority: 1 } ] })';
+        fi;
+        echo "mongo-init done";
 
   # ---- cache / hot counters: Redis ----
   redis:
@@ -38,15 +87,15 @@ services:
     environment:
       # these OVERRIDE anything in .env, and are the values that must be container-correct:
       - PORT=8000
-      - DB_URL=mongodb://mongo:27017 # "mongo" = the service name above, NOT localhost
+      # all 3 replica-set members + the set name; the driver discovers the primary and follows failovers
+      - DB_URL=mongodb://mongo1:27017,mongo2:27017,mongo3:27017/?replicaSet=rs0
       - REDIS_URL=redis://redis:6379 # "redis" = the redis service name
 
-    ports:
-      - "8000:8000"                  #HOST_PORT:CONTAINER_PORT (host/VM PORT :CONT. PORT)
-
     depends_on:
-      - mongo
-      - redis
+      mongo-init:
+        condition: service_completed_successfully # start only after the replica set is formed
+      redis:
+        condition: service_started
     deploy:
       replicas: 2 # run 2 identical backend instances (or: docker compose up --scale server=2)
     networks:
@@ -68,8 +117,10 @@ services:
 
 
 volumes:
-  mongo_data: # the persistent disk for mongo
-  redis_data: # persistence for redis (append-only file)
+  mongo_data:  # primary (mongo1) — reuses your existing data
+  mongo2_data: # secondary 2
+  mongo3_data: # secondary 3
+  redis_data:  # persistence for redis (append-only file)
 
 networks:
   videotube-net:
