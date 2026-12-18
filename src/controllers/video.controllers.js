@@ -3,6 +3,7 @@ import { ApiError } from "../utils/ApiError.js";
 import { ApiResponse } from "../utils/ApiResponse.js";
 import { Video } from "../models/video.model.js";
 import { upload_on_cloudinary } from "../models/cloudinary.js";
+import { upload_to_minio, resolve_media_url } from "../utils/storage.js";
 import mongoose from "mongoose";
 import { register_view, get_pending_views, get_pending_views_map, get_cached_video, set_cached_video, invalidate_video_cache } from "../utils/views.js";
 
@@ -35,26 +36,29 @@ const upload_video=asyncHandler(async(req,res)=>{
         throw new ApiError(400,"title or description is missing")
     }
 
-    const uploaded_video=await upload_on_cloudinary(video_path);
-    console.log(uploaded_video)
-    if(!uploaded_video) 
+    // Layer 5: push the raw files to MinIO (object storage) instead of Cloudinary.
+    // We store the returned object KEY in Mongo; presigned URLs are minted at read time.
+    const video_key = await upload_to_minio(video_path, "video");
+    if(!video_key)
     {
         throw new ApiError(500,"Video upload failed")
     }
 
-    const uploaded_thumbnail=await upload_on_cloudinary(thumbnail_path);
-    if(!uploaded_thumbnail)
+    const thumbnail_key = await upload_to_minio(thumbnail_path, "thumbnail");
+    if(!thumbnail_key)
     {
         throw new ApiError(500,"Thumbnail upload failed")
     }
 
-    const duration = uploaded_video.duration || Number(req.body.duration) || 0;
+    // NOTE: Cloudinary used to hand us the duration for free. MinIO doesn't, so for now
+    // we take it from the request; accurate probing (ffmpeg/ffprobe) arrives in Layer 6.
+    const duration = Number(req.body.duration) || 0;
     const video=await Video.create({
-        video_file:uploaded_video.url||uploaded_video.secure_url,
-        thumbnail:uploaded_thumbnail.url||uploaded_thumbnail.secure_url,
+        video_file: video_key,     // MinIO object key
+        thumbnail: thumbnail_key,  // MinIO object key
         title,
         description:description,
-        duration, // uploaded_video has duration property in it which cloudinary itself provides 
+        duration,
         owner:req.user._id,
         tags: tags
     })
@@ -142,6 +146,11 @@ const get_video = asyncHandler(async (req, res) => {
     // after a flush — an accepted, bounded staleness for view counts.
     const pending = await get_pending_views(id);
     video.views = (video.views || 0) + pending;
+
+    // Layer 5: turn the stored MinIO keys into browser-playable presigned URLs for the
+    // response only (the cache still holds the bare keys, so URLs never go stale in cache).
+    video.video_file = await resolve_media_url(video.video_file);
+    video.thumbnail = await resolve_media_url(video.thumbnail);
 
     return res.status(200).json(new ApiResponse(200, { video, is_owner }, "Video fetched"));
 });
@@ -255,14 +264,12 @@ const stream_video=asyncHandler(async(req,res)=>{
         throw new ApiError(404,"Video not found");
     }
    
-    if(process.env.CLOUDINARY_SIGNED==='true')
+    // Layer 5: redirect straight to a presigned MinIO URL (or a legacy Cloudinary URL).
+    // The browser then streams the bytes directly from storage — the app never pipes them.
+    const media_url = await resolve_media_url(video.video_file);
+    if(media_url)
     {
-        const signed=await get_signed_video_url_from_url(video.video_file);
-        if(signed)
-        {
-            return res.redirect(signed);
-        }
-        return res.redirect(video.video_file);
+        return res.redirect(media_url);
     }
     
     const is_owner =

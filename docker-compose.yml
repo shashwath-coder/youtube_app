@@ -73,6 +73,42 @@ services:
     networks:
       - videotube-net
 
+  # ---- object storage: MinIO (S3-compatible) — Layer 5 ----
+  # self-hosted blob store for video/thumbnail files. The bucket stays PRIVATE;
+  # the app hands out time-limited presigned URLs so browsers fetch files directly.
+  minio:
+    image: minio/minio:latest
+    container_name: videotube-minio
+    restart: unless-stopped
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      - MINIO_ROOT_USER=minioadmin
+      - MINIO_ROOT_PASSWORD=minioadmin123 # you INVENT these; the app uses them as its S3 keys
+    ports:
+      - "9000:9000" # S3 API — the browser must reach this for presigned URLs
+      - "9001:9001" # web console -> http://localhost:9001
+    volumes:
+      - minio_data:/data
+    networks:
+      - videotube-net
+
+  # one-shot: create the "videos" bucket once (idempotent), then exit
+  minio-init:
+    image: minio/mc:latest
+    container_name: videotube-minio-init
+    restart: "no"
+    depends_on:
+      - minio
+    networks:
+      - videotube-net
+    entrypoint:
+      - sh
+      - -c
+      - |
+        until mc alias set local http://minio:9000 minioadmin minioadmin123 >/dev/null 2>&1; do echo "waiting for minio..."; sleep 2; done;
+        mc mb --ignore-existing local/videos;
+        echo "minio-init done";
+
   # ---- stateless app: your Node/Express backend (now horizontally scaled) ----
   server:
     build: . # build the Dockerfile in this folder
@@ -90,12 +126,23 @@ services:
       # all 3 replica-set members + the set name; the driver discovers the primary and follows failovers
       - DB_URL=mongodb://mongo1:27017,mongo2:27017,mongo3:27017/?replicaSet=rs0
       - REDIS_URL=redis://redis:6379 # "redis" = the redis service name
+      # ---- MinIO (Layer 5) ----
+      - MINIO_ENDPOINT=minio          # internal host the app uploads to
+      - MINIO_PORT=9000
+      - MINIO_USE_SSL=false
+      - MINIO_ACCESS_KEY=minioadmin
+      - MINIO_SECRET_KEY=minioadmin123
+      - MINIO_BUCKET=videos
+      - MINIO_PUBLIC_ENDPOINT=localhost # host the BROWSER reaches (presigned URLs use this)
+      - MINIO_PUBLIC_PORT=9000
 
     depends_on:
       mongo-init:
         condition: service_completed_successfully # start only after the replica set is formed
       redis:
         condition: service_started
+      minio-init:
+        condition: service_completed_successfully # start only after the bucket exists
     deploy:
       replicas: 2 # run 2 identical backend instances (or: docker compose up --scale server=2)
     networks:
@@ -121,6 +168,7 @@ volumes:
   mongo2_data: # secondary 2
   mongo3_data: # secondary 3
   redis_data:  # persistence for redis (append-only file)
+  minio_data:  # object storage for video/thumbnail files (Layer 5)
 
 networks:
   videotube-net:

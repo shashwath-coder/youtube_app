@@ -38,7 +38,7 @@ actual video/image files live on Cloudinary (already a CDN) — never on our ser
 | 2b | Cache-aside for video metadata | ✅ done |
 | 3 | Nginx + 2 backend replicas | ✅ done |
 | 4 | MongoDB replication (3-node replica set) | ✅ done |
-| 5 | Self-hosted storage (MinIO/S3) + CDN + transcoding | ⬜ planned |
+| 5 | Self-hosted storage (MinIO/S3) + presigned serving | 🚧 step 1 done (CDN cache, avatars, transcoding pending) |
 | 6 | Queue + dedicated worker (incl. moving the view-flusher here) | ⬜ planned |
 | 7+ | Observability, CI/CD, Kubernetes | ⬜ planned |
 
@@ -54,7 +54,7 @@ actual video/image files live on Cloudinary (already a CDN) — never on our ser
 
 **⬜ Next up**
 
-6. **Layer 5 — Self-hosted storage (MinIO/S3) + CDN + transcoding.** Object storage, presigned URLs, ffmpeg transcode to multiple resolutions, adaptive (HLS/DASH) streaming. *Solves/teaches: the "real" YouTube media pipeline (currently on Cloudinary).* ← **recommended next**
+6. **Layer 5 — Self-hosted storage (MinIO/S3) + CDN + transcoding.** 🚧 *in progress.* **Step 1 done:** MinIO object storage + presigned-URL serving for video/thumbnail. **Pending:** Nginx CDN cache, avatar/cover full-replace, and transcoding (deferred to Layer 6). *Teaches: object storage, presigned URLs, build-vs-buy vs Cloudinary.*
 7. **Layer 6 — Message queue + dedicated worker.** BullMQ/RabbitMQ + a worker for async jobs (transcoding, emails); move the view-flusher here out of every replica. *Learn: async processing, producer/consumer, retries/decoupling.*
 8. **Layer 7+ — Observability, CI/CD, Kubernetes.** Logs/metrics/dashboards (Prometheus/Grafana), GitHub Actions pipeline, K8s orchestration (auto-scaling, self-healing, rolling deploys).
 
@@ -287,6 +287,50 @@ docker start videotube-mongo1       # it rejoins as a secondary
 
 ---
 
+## Layer 5 — Self-hosted storage (MinIO) + presigned serving  🚧 *(step 1)*
+
+**Problem:** video/thumbnail files were on **Cloudinary** (a managed vendor). Goal: own the media pipeline with open-source parts — understand object storage, CDNs, presigned URLs, and transcoding instead of relying on a black box. (Honest note: Cloudinary already did all this; this is a **learning/resume** layer and the most optional one.)
+
+**Concept (4 pieces):**
+- **Object storage (MinIO)** — a self-hosted, **S3-compatible** blob store. Files = **objects** in **buckets**, each with a **key** (its name). MinIO is *software you run* (data on *your* disk) — not a vendor holding your data, and the S3 API is portable across providers → the opposite of lock-in.
+- **Presigned URLs** — the app *authorizes* (mints a time-limited signed link); the **browser fetches bytes directly** from MinIO. The app never becomes a byte-pipe.
+- **CDN** — edge cache for files (same principle as Redis caching, but for big files, geographically). Simulated locally with an Nginx caching proxy. *(pending)*
+- **Transcoding** — ffmpeg → multiple resolutions + HLS/DASH chunks for adaptive streaming. Slow/CPU-heavy → **deferred to Layer 6's worker**.
+
+### Decisions
+
+| Decision | Chosen | Why |
+|---|---|---|
+| Scope (transcoding now or later) | **defer transcoding to Layer 6** | it's slow + CPU-heavy; must run async in a worker, not block the upload request. Keeps this layer deployable. |
+| How bytes move | **presigned URLs** | app only signs; browser talks to MinIO directly → scalable, app isn't a pipe. |
+| Replace vs coexist with Cloudinary | **full replace** (staged) | cleanest end-state, no two-storage "split brain". Staged: video/thumbnail first, avatars next. |
+| CDN (local) | **Nginx caching proxy in front of MinIO** *(pending)* | teaches edge-caching with no cloud account. |
+
+### Key code (step 1)
+
+- [`src/utils/storage.js`](src/utils/storage.js) — the S3 client + helpers. Two clients: an **internal** one (`minio:9000`) for uploads, and a **public** one (`localhost:9000`) used *only* to mint presigned URLs the browser can reach. `resolve_media_url` returns legacy Cloudinary URLs as-is but presigns bare MinIO keys (so old videos keep working):
+```js
+export const resolve_media_url = async (value) => {
+  if (!value) return value;
+  if (/^https?:\/\//i.test(value)) return value; // legacy Cloudinary URL
+  return (await get_presigned_get_url(value)) || value; // MinIO key -> presigned URL
+};
+```
+- [`docker-compose.yml`](docker-compose.yml) — a `minio` service (API `9000`, console `9001`, `minio_data` volume) + a one-shot `minio-init` (via `mc`) that creates the `videos` bucket. `server` now also waits on `minio-init`, and gets `MINIO_*` env (note `MINIO_PUBLIC_ENDPOINT=localhost` — the browser can't resolve `minio`).
+- [`src/controllers/video.controllers.js`](src/controllers/video.controllers.js) — `upload_video` stores the MinIO **key** in `video_file`/`thumbnail`; `get_video` and `stream_video` call `resolve_media_url` to hand the browser a presigned URL.
+
+### The presigned-in-Docker gotcha (important)
+A presigned URL embeds the host it was signed for. If we signed with the internal name `minio:9000`, the **browser couldn't resolve it**. So `storage.js` keeps a *second* client bound to `MINIO_PUBLIC_ENDPOINT=localhost:9000` purely for minting URLs. The bucket stays **private** — presigned URLs are what grant temporary read access.
+
+### Pending (step 2 + Layer 6)
+- Nginx caching proxy as the "CDN" in front of MinIO.
+- Avatars/cover images → MinIO (completes "full replace"); ripples into the user-profile aggregation pipelines.
+- Duration via ffprobe + transcoding → **Layer 6** (worker).
+
+**Payoff:** you now own storage + delivery with open-source parts and can articulate **build-vs-buy** vs a managed service — a stronger story than "I called Cloudinary's API."
+
+---
+
 ## Cross-cutting concepts & clarifications (things we dug into)
 
 - **JWT flow (stateless auth):** login issues a short-lived **access token** + long-lived **refresh token** (set as `httpOnly` cookies); `verify_jwt` middleware verifies the access token on each request and sets `req.user`; refresh uses a DB-stored refresh token so it can be revoked (logout). See [`src/middlewares/auth.middleware.js`](src/middlewares/auth.middleware.js) and [`src/models/user.model.js`](src/models/user.model.js). *(Known bug to fix: the refresh handler destructures `new_refresh_token`, but the helper returns `refresh_token` → it's `undefined`.)*
@@ -441,6 +485,31 @@ Redis's *only* role in a like/dislike is deleting the stale `…:meta` copy. The
 
 ### 5. `MONITOR` shows **commands received**, not **data changed**
 Hitting like always prints `"DEL" "video:<id>:meta"` in `MONITOR` even if the key wasn't there — because the app *unconditionally sends* the `DEL`. `MONITOR` logs what Redis was *asked* to do, not whether anything changed. The `0` (nothing deleted) vs `1` (deleted) return value isn't shown by `MONITOR`. (And usually the key *was* there, since opening the video cached it first.)
+
+### 6. MinIO: ports 9000 vs 9001 (and host:container publishing)
+A port is a **numbered door** where a service listens. MinIO opens **two**: **9000 = the S3 API** (machines + the browser downloading files) and **9001 = the web console** (a human dashboard at `http://localhost:9001`). Those doors live *inside the container*; `"9000:9000"` **publishes** them — left = **your laptop (host)**, right = **container**. We publish 9000 so the browser can fetch files via presigned URLs, and 9001 so you can click around the console. (The app itself does NOT use the published 9000 — it reaches MinIO internally as `minio:9000`.)
+
+### 7. Why TWO MinIO clients (`minio` vs `minioPublic`)
+Same MinIO, two different **addresses**, chosen by **who uses the result**:
+- `minio` → endpoint **`minio:9000`** (internal Docker name). Used **by the app** for **uploads (`fPutObject`) and deletes (`removeObject`)** — traffic that never leaves Docker.
+- `minioPublic` → endpoint **`localhost:9000`**. Used **only** to **generate presigned URLs (`presignedGetObject`)**, because a presigned URL *bakes in* whatever host its client was configured with, and the **browser is outside Docker** — it can't resolve `minio`, but it *can* reach `localhost`.
+
+Analogy: tell a coworker *inside the building* "go to room **Minio**"; tell a visitor *on the street* the **street address** "localhost, door 9000." Same room, different address by audience.
+
+### 8. A presigned URL literally contains the endpoint host
+It looks like `http://localhost:9000/videos/<key>?X-Amz-Signature=...&X-Amz-Expires=3600`. The `localhost:9000` is there *because* it was signed by `minioPublic`. ⚠️ On a real server you'd set `MINIO_PUBLIC_ENDPOINT` to the public domain (e.g. `storage.mysite.com`) and the URLs would contain that instead — **code unchanged, just the env var.**
+
+### 9. Two different meanings of "private"
+When we say MinIO/the bucket is "private," that's really **two** things stacked:
+1. **Network reachability** — the name `minio` only resolves *inside* Docker (Docker DNS); the browser can't find it. → why the URL needs `localhost`/a public host.
+2. **Authorization** — the bucket won't serve objects without a **valid signature**. → why we need a *presigned* URL at all.
+The presigned URL solves **both**: a reachable host **and** a valid signature.
+
+### 10. Key vs URL, bucket naming, and SSL
+- **Key** = the object's permanent name/path in the bucket (e.g. `video/<uuid>.mp4`); this is what's stored in **Mongo**. It is **not** clickable.
+- **Presigned URL** = a short-lived clickable link *generated from* the key at read-time (dies after the expiry). `presignedGetObject(bucket, key, expiry)` builds it; the browser opens it and MinIO streams the file directly.
+- **Bucket** = an arbitrary top-level container name. `videos` holds **both** videos and image thumbnails, organized by key prefixes (`video/…`, `thumbnail/…`) — the name doesn't restrict content.
+- **SSL** (`useSSL`) = the encryption behind `https`. `false` locally (plain http); `true` in production.
 
 ---
 
