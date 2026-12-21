@@ -30,6 +30,7 @@ const minioPublic = new Client({
   useSSL: USE_SSL,
   accessKey: ACCESS_KEY,
   secretKey: SECRET_KEY,
+  region:"us-east-1",
 });
 
 const content_type_for = (ext) => {

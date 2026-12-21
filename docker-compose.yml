@@ -77,7 +77,7 @@ services:
   # self-hosted blob store for video/thumbnail files. The bucket stays PRIVATE;
   # the app hands out time-limited presigned URLs so browsers fetch files directly.
   minio:
-    image: minio/minio:latest
+    image: pgsty/minio:latest
     container_name: videotube-minio
     restart: unless-stopped
     command: ["server", "/data", "--console-address", ":9001"]
@@ -94,7 +94,7 @@ services:
 
   # one-shot: create the "videos" bucket once (idempotent), then exit
   minio-init:
-    image: minio/mc:latest
+    image: pgsty/minio:latest
     container_name: videotube-minio-init
     restart: "no"
     depends_on:
