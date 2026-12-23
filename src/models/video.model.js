@@ -31,6 +31,12 @@ const video_schema=new Schema(
             type:Boolean,
             default:true
         },
+        // Layer 5 step 2: members-only video. When true, the video file lives in the
+        // PRIVATE MinIO bucket and is served only via a presigned URL to subscribers/owner.
+        members_only:{
+            type:Boolean,
+            default:false
+        },
         owner:{
             type:Schema.Types.ObjectId,// reference to a user
             ref:"User"

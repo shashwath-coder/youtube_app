@@ -11,7 +11,16 @@ const PUBLIC_PORT = parseInt(process.env.MINIO_PUBLIC_PORT || "9000", 10);
 const USE_SSL = process.env.MINIO_USE_SSL === "true";
 const ACCESS_KEY = process.env.MINIO_ACCESS_KEY || "minioadmin";
 const SECRET_KEY = process.env.MINIO_SECRET_KEY || "minioadmin";
-export const BUCKET = process.env.MINIO_BUCKET || "videos";
+
+// Two buckets with different policies:
+//  - PUBLIC_BUCKET  ("videos")  -> public-read; served via the Nginx CDN cache as stable URLs
+//  - PRIVATE_BUCKET ("members") -> private; served ONLY via short-lived presigned URLs
+export const PUBLIC_BUCKET = process.env.MINIO_BUCKET || "videos";
+export const PRIVATE_BUCKET = process.env.MINIO_PRIVATE_BUCKET || "members";
+
+// base URL the browser uses for public media. Points at NGINX (not MinIO) so the
+// files are cached at the edge. e.g. http://localhost:8080/media/<key>
+const MEDIA_BASE = (process.env.MEDIA_BASE_URL || "http://localhost:8080").replace(/\/+$/, "");
 
 // the client the APP uses to upload/delete (talks to "minio:9000" inside Docker)
 const minio = new Client({
@@ -24,13 +33,15 @@ const minio = new Client({
 
 // a SECOND client used ONLY to mint presigned URLs with a browser-reachable host
 // (the browser is not inside the Docker network, so it can't resolve "minio").
+// region is set so presignedGetObject signs locally instead of trying to reach the
+// endpoint for a region lookup (which would ECONNREFUSED on localhost inside the container).
 const minioPublic = new Client({
   endPoint: PUBLIC_ENDPOINT,
   port: PUBLIC_PORT,
   useSSL: USE_SSL,
   accessKey: ACCESS_KEY,
   secretKey: SECRET_KEY,
-  region:"us-east-1",
+  region: "us-east-1",
 });
 
 const content_type_for = (ext) => {
@@ -47,13 +58,14 @@ const content_type_for = (ext) => {
   }
 };
 
-// upload a local temp file to MinIO under "<prefix>/<uuid><ext>"; returns the object KEY
-export const upload_to_minio = async (local_file_path, prefix = "misc") => {
+// upload a local temp file to MinIO under "<prefix>/<uuid><ext>"; returns the object KEY.
+// pass { bucket: PRIVATE_BUCKET } to store a members-only (private) object.
+export const upload_to_minio = async (local_file_path, prefix = "misc", { bucket = PUBLIC_BUCKET } = {}) => {
   if (!local_file_path) return null;
   try {
     const ext = path.extname(local_file_path);
     const key = `${prefix}/${randomUUID()}${ext}`;
-    await minio.fPutObject(BUCKET, key, local_file_path, {
+    await minio.fPutObject(bucket, key, local_file_path, {
       "Content-Type": content_type_for(ext),
     });
     fs.unlinkSync(local_file_path); // drop the temp file after a successful upload
@@ -65,32 +77,55 @@ export const upload_to_minio = async (local_file_path, prefix = "misc") => {
   }
 };
 
-// a time-limited, browser-reachable download URL for a private object (default 1h)
-export const get_presigned_get_url = async (key, expiry_seconds = 3600) => {
+// the stable, cacheable PUBLIC url for a key (no signing — the bucket is public-read).
+// routed through Nginx (MEDIA_BASE) so repeat fetches hit the CDN cache.
+export const public_media_url = (key) => {
+  if (!key) return key;
+  return `${MEDIA_BASE}/media/${key}`;
+};
+
+// a time-limited, browser-reachable download URL for a PRIVATE object (default 1h).
+export const get_presigned_get_url = async (key, expiry_seconds = 3600, bucket = PRIVATE_BUCKET) => {
   if (!key) return null;
   try {
-    return await minioPublic.presignedGetObject(BUCKET, key, expiry_seconds);
+    return await minioPublic.presignedGetObject(bucket, key, expiry_seconds);
   } catch (e) {
     console.error("get_presigned_get_url failed:", e.message);
     return null;
   }
 };
 
-// resolve a stored media value to something playable:
+// resolve a stored PUBLIC media value to something the browser can load:
 //  - legacy Cloudinary values are already full http(s) URLs -> return as-is
-//  - MinIO values are bare object keys -> mint a presigned URL
-// (this lets old Cloudinary videos keep working while new ones use MinIO)
-export const resolve_media_url = async (value) => {
+//  - MinIO keys -> a stable public CDN url (NOT presigned; the bucket is public-read)
+export const resolve_media_url = (value) => {
   if (!value) return value;
-  if (/^https?:\/\//i.test(value)) return value;
-  return (await get_presigned_get_url(value)) || value;
+  if (/^https?:\/\//i.test(value)) return value; // legacy Cloudinary URL
+  return public_media_url(value);                 // MinIO key -> stable /media/<key>
 };
 
-// delete an object (skips legacy Cloudinary URLs, which MinIO doesn't own)
-export const delete_from_minio = async (key) => {
-  if (!key || /^https?:\/\//i.test(key)) return;
+// resolve a PRIVATE (members-only) key to a short-lived presigned URL.
+//  - legacy Cloudinary values stay as-is
+//  - MinIO keys -> presigned URL from the private bucket
+export const resolve_private_url = async (value, expiry_seconds = 3600) => {
+  if (!value) return value;
+  if (/^https?:\/\//i.test(value)) return value;
+  return (await get_presigned_get_url(value, expiry_seconds, PRIVATE_BUCKET)) || null;
+};
+
+// delete an object (skips legacy Cloudinary URLs, which MinIO doesn't own).
+// also accepts a full /media/<key> public URL and strips it back to the key.
+export const delete_from_minio = async (value, bucket = PUBLIC_BUCKET) => {
+  if (!value) return;
+  let key = value;
+  if (/^https?:\/\//i.test(value)) {
+    const marker = "/media/";
+    const idx = value.indexOf(marker);
+    if (idx === -1) return; // a non-MinIO (e.g. Cloudinary) URL -> nothing to delete here
+    key = value.slice(idx + marker.length);
+  }
   try {
-    await minio.removeObject(BUCKET, key);
+    await minio.removeObject(bucket, key);
   } catch (e) {
     console.error("delete_from_minio failed:", e.message);
   }

@@ -106,7 +106,9 @@ services:
       - -c
       - |
         until mc alias set local http://minio:9000 minioadmin minioadmin123 >/dev/null 2>&1; do echo "waiting for minio..."; sleep 2; done;
-        mc mb --ignore-existing local/videos;
+        mc mb --ignore-existing local/videos;   # PUBLIC bucket: public videos, thumbnails, avatars, covers
+        mc mb --ignore-existing local/members;  # PRIVATE bucket: members-only video files (presigned only)
+        mc anonymous set download local/videos; # make the public bucket readable by anyone (so Nginx can cache it)
         echo "minio-init done";
 
   # ---- stateless app: your Node/Express backend (now horizontally scaled) ----
@@ -132,9 +134,11 @@ services:
       - MINIO_USE_SSL=false
       - MINIO_ACCESS_KEY=minioadmin
       - MINIO_SECRET_KEY=minioadmin123
-      - MINIO_BUCKET=videos
+      - MINIO_BUCKET=videos            # PUBLIC bucket (public-read, served via the CDN cache)
+      - MINIO_PRIVATE_BUCKET=members   # PRIVATE bucket (members-only, presigned URLs only)
       - MINIO_PUBLIC_ENDPOINT=localhost # host the BROWSER reaches (presigned URLs use this)
       - MINIO_PUBLIC_PORT=9000
+      - MEDIA_BASE_URL=http://localhost:8080 # Nginx front door; public media served + cached under /media/
 
     depends_on:
       mongo-init:
@@ -157,6 +161,7 @@ services:
       - "8080:80" # the ONLY entry point now -> http://localhost:8080
     volumes:
       - ./nginx.conf:/etc/nginx/nginx.conf:ro # our load-balancer config, mounted read-only
+      - nginx_cache:/var/cache/nginx          # CDN cache for public media (/media/*)
     depends_on:
       - server
     networks:
@@ -169,6 +174,7 @@ volumes:
   mongo3_data: # secondary 3
   redis_data:  # persistence for redis (append-only file)
   minio_data:  # object storage for video/thumbnail files (Layer 5)
+  nginx_cache: # Nginx CDN cache for public media served under /media/ (Layer 5 step 2)
 
 networks:
   videotube-net:

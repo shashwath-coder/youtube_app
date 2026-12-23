@@ -1,7 +1,7 @@
 import { asyncHandler } from "../utils/async_handler.js";
 import {ApiError} from "../utils/ApiError.js"
 import {User} from "../models/user.model.js"  // so this User can call mongodb and access its data how many ever times... just use rthis whereever u want
-import { upload_on_cloudinary,get_public_url_id } from "../models/cloudinary.js";
+import { upload_to_minio, public_media_url, delete_from_minio } from "../utils/storage.js";
 import { ApiResponse } from "../utils/ApiResponse.js";
 import jwt from "jsonwebtoken";
 import mongoose from "mongoose";
@@ -67,18 +67,20 @@ const register_user=asyncHandler(async(req,res)=>{
     {
         throw new ApiError(400,"avatar file is required")
     }
-    const avatar=await upload_on_cloudinary(avatar_local_path);
-    const cover_img=await upload_on_cloudinary(cover_image_local_path);
+    // Layer 5 step 2: avatars/covers go to the PUBLIC MinIO bucket; we store the stable
+    // public CDN URL (not a bare key) so user-profile aggregation pipelines can return it as-is.
+    const avatar_key=await upload_to_minio(avatar_local_path,"avatar");
+    const cover_key=cover_image_local_path ? await upload_to_minio(cover_image_local_path,"cover") : null;
 
-    if(!avatar)
+    if(!avatar_key)
     {
         throw new ApiError(400,"avatar file is required")
     }
 
    const user= await User.create({
         full_name,
-        avatar:avatar.url,
-        cover_image:cover_img?.url||"",
+        avatar:public_media_url(avatar_key),
+        cover_image:cover_key?public_media_url(cover_key):"",
         email,
         password,
         username:username.toLowerCase()
@@ -336,12 +338,12 @@ const update_user_avatar=asyncHandler(async(req,res)=>{
     {
         throw new ApiError(400,"avatar file is missing")
     }
-    const avatar=await upload_on_cloudinary(avatar_local_path)
+    const avatar_key=await upload_to_minio(avatar_local_path,"avatar")
 
     let user=await User.findById(req.user?._id)
 
     const old_avatar_url=user?.avatar;
-    if(!avatar.url)
+    if(!avatar_key)
     {
         throw new ApiError(400,"error while uploading avatar")
     }
@@ -350,7 +352,7 @@ const update_user_avatar=asyncHandler(async(req,res)=>{
         req.user?._id,
         {
         $set:{
-            avatar:avatar.url
+            avatar:public_media_url(avatar_key)
         }
     },
         {
@@ -358,7 +360,8 @@ const update_user_avatar=asyncHandler(async(req,res)=>{
         }
     ).select("-password")
 
-    await get_public_url_id(old_avatar_url)
+    // best-effort cleanup of the previous avatar (skips legacy Cloudinary URLs)
+    await delete_from_minio(old_avatar_url)
     return res
     .status(200)
     .json(new ApiResponse(200,user,"user avatar updated"))
@@ -370,24 +373,30 @@ const update_user_cover_image=asyncHandler(async(req,res)=>{
     {
         throw new ApiError(400,"cover file is missing")
     }
-    const cover_image=await upload_on_cloudinary(cover_image_local_path)
+    const cover_key=await upload_to_minio(cover_image_local_path,"cover")
 
-    if(!cover_image.url)
+    if(!cover_key)
     {
         throw new ApiError(400,"error while uploading cover image")
     }
+
+    let user_doc=await User.findById(req.user?._id)
+    const old_cover_url=user_doc?.cover_image;
 
     const user= await User.findByIdAndUpdate(
         req.user?._id,
         {
         $set:{
-            cover_image:cover_image.url
+            cover_image:public_media_url(cover_key)
         }
     },
         {
             new:true
         }
     ).select("-password")
+
+    // best-effort cleanup of the previous cover image (skips legacy Cloudinary URLs)
+    await delete_from_minio(old_cover_url)
 
     return res
     .status(200)

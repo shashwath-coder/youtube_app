@@ -2,10 +2,21 @@ import { asyncHandler } from "../utils/async_handler.js";
 import { ApiError } from "../utils/ApiError.js";
 import { ApiResponse } from "../utils/ApiResponse.js";
 import { Video } from "../models/video.model.js";
-import { upload_on_cloudinary } from "../models/cloudinary.js";
-import { upload_to_minio, resolve_media_url } from "../utils/storage.js";
+import { upload_to_minio, resolve_media_url, resolve_private_url, PUBLIC_BUCKET, PRIVATE_BUCKET } from "../utils/storage.js";
+import { subscription } from "../models/subscription.model.js";
 import mongoose from "mongoose";
 import { register_view, get_pending_views, get_pending_views_map, get_cached_video, set_cached_video, invalidate_video_cache } from "../utils/views.js";
+
+// members-only access = the channel owner, OR a subscriber of that channel.
+// (reuses the existing subscribe feature as "membership".)
+const can_access_members = async (user, video) => {
+    if (!user) return false;
+    const owner_id = video.owner?._id || video.owner;
+    if (!owner_id) return false;
+    if (String(owner_id) === String(user._id)) return true; // the owner always has access
+    const sub = await subscription.exists({ subscriber: user._id, channel: owner_id });
+    return !!sub;
+};
 
 const upload_video=asyncHandler(async(req,res)=>{
 
@@ -36,14 +47,19 @@ const upload_video=asyncHandler(async(req,res)=>{
         throw new ApiError(400,"title or description is missing")
     }
 
-    // Layer 5: push the raw files to MinIO (object storage) instead of Cloudinary.
-    // We store the returned object KEY in Mongo; presigned URLs are minted at read time.
-    const video_key = await upload_to_minio(video_path, "video");
+    // Layer 5 step 2: a members-only video's FILE goes to the PRIVATE bucket (served via
+    // presigned URLs); a public video's file goes to the public bucket (served via the CDN).
+    const members_only = req.body.members_only === "true" || req.body.members_only === true;
+
+    const video_key = await upload_to_minio(video_path, "video", {
+        bucket: members_only ? PRIVATE_BUCKET : PUBLIC_BUCKET,
+    });
     if(!video_key)
     {
         throw new ApiError(500,"Video upload failed")
     }
 
+    // thumbnail is ALWAYS public (shown in listings even for a locked members-only video)
     const thumbnail_key = await upload_to_minio(thumbnail_path, "thumbnail");
     if(!thumbnail_key)
     {
@@ -54,13 +70,14 @@ const upload_video=asyncHandler(async(req,res)=>{
     // we take it from the request; accurate probing (ffmpeg/ffprobe) arrives in Layer 6.
     const duration = Number(req.body.duration) || 0;
     const video=await Video.create({
-        video_file: video_key,     // MinIO object key
-        thumbnail: thumbnail_key,  // MinIO object key
+        video_file: video_key,     // MinIO object key (private bucket if members_only)
+        thumbnail: thumbnail_key,  // MinIO object key (public bucket)
         title,
         description:description,
         duration,
         owner:req.user._id,
-        tags: tags
+        tags: tags,
+        members_only,
     })
 
     return res
@@ -147,10 +164,26 @@ const get_video = asyncHandler(async (req, res) => {
     const pending = await get_pending_views(id);
     video.views = (video.views || 0) + pending;
 
-    // Layer 5: turn the stored MinIO keys into browser-playable presigned URLs for the
-    // response only (the cache still holds the bare keys, so URLs never go stale in cache).
-    video.video_file = await resolve_media_url(video.video_file);
-    video.thumbnail = await resolve_media_url(video.thumbnail);
+    // Layer 5 step 2: resolve stored MinIO keys into browser URLs for the response only
+    // (the cache keeps bare keys, so URLs never go stale in cache).
+    // thumbnail is always public.
+    video.thumbnail = resolve_media_url(video.thumbnail);
+
+    // members-only videos: serve the file from the PRIVATE bucket via a presigned URL,
+    // but only to the owner or a subscriber. Everyone else sees it "locked".
+    if (video.members_only) {
+        const allowed = await can_access_members(req.user, video);
+        if (allowed) {
+            video.video_file = await resolve_private_url(video.video_file);
+            video.locked = false;
+        } else {
+            video.video_file = null;
+            video.locked = true;
+        }
+    } else {
+        video.video_file = resolve_media_url(video.video_file); // stable public CDN URL
+        video.locked = false;
+    }
 
     return res.status(200).json(new ApiResponse(200, { video, is_owner }, "Video fetched"));
 });
@@ -248,8 +281,6 @@ const toggle_dislike=asyncHandler(async(req,res)=>{
     return res.status(200).json(new ApiResponse(200, { disliked: !disliked, video: updated }, "Toggled like"));
 })
 
-import { get_signed_video_url_from_url } from "../models/cloudinary.js";
-
 const stream_video=asyncHandler(async(req,res)=>{
     const{id}=req.params;
 
@@ -259,51 +290,29 @@ const stream_video=asyncHandler(async(req,res)=>{
 
     // view counting now happens ONCE in get_video (via Redis); streaming the bytes
     // is no longer a second +1. So here we just read the fields we need.
-    const video = await Video.findById(id).select("video_file public_id owner");
+    const video = await Video.findById(id).select("video_file owner members_only");
     if(!video) {
         throw new ApiError(404,"Video not found");
     }
-   
-    // Layer 5: redirect straight to a presigned MinIO URL (or a legacy Cloudinary URL).
-    // The browser then streams the bytes directly from storage — the app never pipes them.
-    const media_url = await resolve_media_url(video.video_file);
-    if(media_url)
-    {
+
+    // Layer 5 step 2: decide the URL by visibility, then redirect so the browser streams
+    // the bytes directly from storage/CDN — the app never pipes them.
+    let media_url;
+    if (video.members_only) {
+        // gate members-only content: only the owner or a subscriber may stream it
+        const allowed = await can_access_members(req.user, video);
+        if (!allowed) {
+            throw new ApiError(403, "This is a members-only video. Subscribe to watch.");
+        }
+        media_url = await resolve_private_url(video.video_file); // presigned, uncached
+    } else {
+        media_url = resolve_media_url(video.video_file);         // stable public CDN URL
+    }
+
+    if (media_url) {
         return res.redirect(media_url);
     }
-    
-    const is_owner =
-        req.user && video.owner && video.owner._id
-            ? video.owner._id.equals(req.user._id)
-            : false;
-
-    if (req.user && !is_owner) {
-        try {
-            // $pull then $push — two quick ops (atomic multi-op transactions would be ideal for strict consistency)
-            await User.findByIdAndUpdate(
-                req.user._id,
-                { $pull: { watch_history: video._id } },
-                { useFindAndModify: false }
-            );
-
-            await User.findByIdAndUpdate(
-                req.user._id,
-                {
-                    $push: {
-                        watch_history: {
-                            $each: [video._id],
-                            $position: 0,
-                            $slice: 100
-                        }
-                    }
-                },
-                { useFindAndModify: false }
-            );
-        } catch (e) {
-            // don't break the response if history update fails; log silently
-            console.error("watch_history update failed", e);
-        }
-    }
+    throw new ApiError(404, "Media not found");
 });
 
 

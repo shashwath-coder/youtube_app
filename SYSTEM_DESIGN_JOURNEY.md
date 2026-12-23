@@ -38,7 +38,7 @@ actual video/image files live on Cloudinary (already a CDN) — never on our ser
 | 2b | Cache-aside for video metadata | ✅ done |
 | 3 | Nginx + 2 backend replicas | ✅ done |
 | 4 | MongoDB replication (3-node replica set) | ✅ done |
-| 5 | Self-hosted storage (MinIO/S3) + presigned serving | 🚧 step 1 done (CDN cache, avatars, transcoding pending) |
+| 5 | Self-hosted storage (MinIO/S3) + CDN cache + members-only | 🚧 step 2 building (CDN cache + avatar migration + members-only; transcoding → Layer 6) |
 | 6 | Queue + dedicated worker (incl. moving the view-flusher here) | ⬜ planned |
 | 7+ | Observability, CI/CD, Kubernetes | ⬜ planned |
 
@@ -54,7 +54,7 @@ actual video/image files live on Cloudinary (already a CDN) — never on our ser
 
 **⬜ Next up**
 
-6. **Layer 5 — Self-hosted storage (MinIO/S3) + CDN + transcoding.** 🚧 *in progress.* **Step 1 done:** MinIO object storage + presigned-URL serving for video/thumbnail. **Pending:** Nginx CDN cache, avatar/cover full-replace, and transcoding (deferred to Layer 6). *Teaches: object storage, presigned URLs, build-vs-buy vs Cloudinary.*
+6. **Layer 5 — Self-hosted storage (MinIO/S3) + CDN cache + members-only.** 🚧 *in progress.* **Step 1 done:** MinIO object storage + presigned serving. **Step 2 (building):** Nginx CDN cache for public media, avatar/cover full-replace, and a members-only feature (private bucket + subscription-gated presigned URLs). **Transcoding** deferred to Layer 6. *Teaches: object storage, presigned URLs, CDN caching, presign-vs-cache trade-off, auth-at-app vs access-at-storage.*
 7. **Layer 6 — Message queue + dedicated worker.** BullMQ/RabbitMQ + a worker for async jobs (transcoding, emails); move the view-flusher here out of every replica. *Learn: async processing, producer/consumer, retries/decoupling.*
 8. **Layer 7+ — Observability, CI/CD, Kubernetes.** Logs/metrics/dashboards (Prometheus/Grafana), GitHub Actions pipeline, K8s orchestration (auto-scaling, self-healing, rolling deploys).
 
@@ -287,7 +287,7 @@ docker start videotube-mongo1       # it rejoins as a secondary
 
 ---
 
-## Layer 5 — Self-hosted storage (MinIO) + presigned serving  🚧 *(step 1)*
+## Layer 5 — Self-hosted storage (MinIO) + presigned serving  🚧 *(step 2)*
 
 **Problem:** video/thumbnail files were on **Cloudinary** (a managed vendor). Goal: own the media pipeline with open-source parts — understand object storage, CDNs, presigned URLs, and transcoding instead of relying on a black box. (Honest note: Cloudinary already did all this; this is a **learning/resume** layer and the most optional one.)
 
@@ -328,6 +328,51 @@ A presigned URL embeds the host it was signed for. If we signed with the interna
 - Duration via ffprobe + transcoding → **Layer 6** (worker).
 
 **Payoff:** you now own storage + delivery with open-source parts and can articulate **build-vs-buy** vs a managed service — a stronger story than "I called Cloudinary's API."
+
+### Step 2 — CDN cache, public/private split, avatar migration & members-only
+
+**The `region` fix (presigned-in-Docker, part 2).** `stream` returned `Cannot GET …/video/<key>.mp4`. Cause: `presignedGetObject` needs the bucket **region**; with none set it tries to *fetch* it from the endpoint first. The `minioPublic` client points at `localhost:9000`, but it runs **inside** the server container → `localhost` = the container itself → **nothing listening → `ECONNREFUSED`** → signing throws → `resolve_media_url` fell back to the bare **key** → `res.redirect` sent a **relative** path → 404. Fix: set `region:"us-east-1"` on the client so signing is **pure local math**, no network call. *Lesson: `localhost` means "whoever is speaking"; inside a container it is NOT the host.*
+
+**The big tension — presigned URLs vs a CDN cache.** A cache keys files by **URL**. Presigned URLs carry a fresh `?X-Amz-Signature=…` **every time**, so:
+- cache by full URL → every URL unique → **0% hit rate** (useless);
+- cache by path only → it hits, but then serves the file to **anyone** with the path, even expired/forged signatures → **presigning's protection is gone**.
+
+So they **fight each other**. Resolution = ask *what's actually private*: public videos gain **nothing** from presigning (anyone may watch), so the cost (no caching) buys no security. **Decision: public assets get stable, cacheable URLs; presigning is reserved for genuinely private content.**
+
+**Public vs private URL generation (key distinction).**
+| | Public bucket `videos` | Private bucket `members` |
+|---|---|---|
+| Need MinIO to *sign*? | ❌ no — plain string you build | ✅ yes — `presignedGetObject` |
+| URL | `http://localhost:8080/media/<key>` (stable, via **Nginx**) | `http://localhost:9000/members/<key>?X-Amz-Signature=…` (unique) |
+| Cacheable? | ✅ yes | ❌ no |
+| Allowed because | bucket policy = **public-read** (`mc anonymous set download`) | a **valid signature** |
+
+> "Generating a URL with MinIO" = **signing**, and that's **only** for private objects. Public URLs are just the object's address glued onto a fixed base — no SDK call.
+
+**Why a CDN cache at all.** First fetch: `browser → Nginx → MinIO` (Nginx saves a copy); next fetches: `browser → Nginx [cached copy]`, MinIO untouched. Big files watched thousands of times → serve from the edge, don't re-read storage every time. Served via `MEDIA_BASE_URL` = `http://localhost:8080` (**Nginx**, not `:9000`) precisely so Nginx can cache it.
+
+**Two buckets (the public-door / locked-room split).** Making `videos` public-read means members-only files **can't** sit there (anyone could grab them). So members-only **video files** live in a separate **private** `members` bucket (no anonymous policy); their **thumbnails stay public** (shown even when locked).
+
+**Avatars/cover → stable public URL in Mongo.** Chosen over "store key + presign" because avatars appear inside **aggregation pipelines** (comment/subscriber lists) where you can't `await presign()` per row. Store the ready `/media/<key>` URL → pipelines return it as-is. ⚠️ *Caveat:* this bakes the host (`localhost:8080`) into the DB — fine locally; for a real domain you'd store a relative path and prepend the host at read-time.
+
+**Members-only = JWT ↔ presign relay (why both are needed).** A **cookie/JWT only reaches YOUR app**; the file is served by **MinIO**, which never sees the cookie. So:
+- **JWT** answers *"is this user a member?"* — checked by your app (`verify_jwt` + a `subscription` lookup).
+- **Presigned URL** answers *"may this fetch, to storage that can't read your cookie, happen now?"* — a short-lived signed pass MinIO can verify itself.
+
+The app checks membership **once**, then mints a presign so the browser streams **directly** from MinIO (app never becomes a byte-pipe). Flow: logged in → request members-only video → app checks owner-or-subscriber → if yes, presign; if no → `locked`/`403`. Alternative "stream every byte through the app" is rejected: it melts the app and throws away CDN/offload.
+*Membership definition here:* a **subscriber** of the channel (a `subscription` doc with `subscriber = viewer`, `channel = owner`) **or** the owner.
+
+### Decisions (step 2)
+
+| Decision | Chosen | Why |
+|---|---|---|
+| Serve public media | **stable `/media/<key>` via Nginx cache** (public-read bucket) | presigning buys no security on public content and kills caching; stable URL finally lets the cache hit |
+| Avatar/cover storage | **store full public URL in Mongo** | works inside aggregation pipelines with zero per-row work (host-baking caveat accepted) |
+| Members-only storage | **separate private `members` bucket + presigned URL** | public-read `videos` can't hold private files; signing gates access without a cookie |
+| Members-only gate | **subscription (subscriber or owner)** | reuses the existing subscribe feature as the "membership" |
+| Range caching | **Nginx `slice` module** | makes seekable video ranges individually cacheable |
+
+**Payoff (step 2):** can explain the **presign-vs-cache trade-off**, the **public-vs-private** storage split, and the **auth-at-app vs access-at-storage relay** — all common system-design interview themes.
 
 ---
 
