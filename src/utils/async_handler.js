@@ -18,7 +18,13 @@ const asyncHandler=(fn)=> async(req,res,next)=>{
         return await fn(req,res,next)// executes your actual route/controller function
     }
     catch(error){
-        res.status(error.code||500).json({
+        const statusCode = Number.isInteger(error.statusCode)
+            ? error.statusCode
+            : 500;
+        if (statusCode === 500) {
+            console.error("Request failed:", error);
+        }
+        res.status(statusCode).json({
             success:false,
             message:error.message
         })

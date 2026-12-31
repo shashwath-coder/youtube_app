@@ -2,10 +2,25 @@ import { asyncHandler } from "../utils/async_handler.js";
 import { ApiError } from "../utils/ApiError.js";
 import { ApiResponse } from "../utils/ApiResponse.js";
 import { Video } from "../models/video.model.js";
-import { upload_to_minio, resolve_media_url, resolve_private_url, PUBLIC_BUCKET, PRIVATE_BUCKET } from "../utils/storage.js";
+import { minio, upload_to_minio, remove_minio_object, resolve_media_url, resolve_private_url, public_api_url, public_media_url, PUBLIC_BUCKET, PRIVATE_BUCKET, STAGING_BUCKET } from "../utils/storage.js";
 import { subscription } from "../models/subscription.model.js";
 import mongoose from "mongoose";
 import { register_view, get_pending_views, get_pending_views_map, get_cached_video, set_cached_video, invalidate_video_cache } from "../utils/views.js";
+import fs from "node:fs/promises";
+import { pipeline } from "node:stream/promises";
+import { hlsContentType } from "../utils/hls.js";
+
+const is_hls_master_key = (value) =>
+    typeof value === "string" &&
+    !/^https?:\/\//i.test(value) &&
+    value.endsWith("/master.m3u8");
+
+const stream_private_hls_object = async (res, key) => {
+    const object_stream = await minio.getObject(PRIVATE_BUCKET, key);
+    res.set("Content-Type", hlsContentType(key));
+    res.set("Cache-Control", "private, no-store");
+    await pipeline(object_stream, res);
+};
 
 // members-only access = the channel owner, OR a subscriber of that channel.
 // (reuses the existing subscribe feature as "membership".)
@@ -18,72 +33,104 @@ const can_access_members = async (user, video) => {
     return !!sub;
 };
 
-const upload_video=asyncHandler(async(req,res)=>{
+const upload_video = asyncHandler(async (req, res) => {
+    const video_path = req.files?.video?.[0].path;
+    const thumbnail_path = req.files?.thumbnail?.[0].path;
+    let source_key;
+    let thumbnail_key;
+    let video_record_write_started = false;
 
-    const video_path=req.files?.video?.[0].path;
-    const thumbnail_path=req.files?.thumbnail?.[0].path;
-    let tags = req.body.tags || [];
+    try {
+        if (!video_path) {
+            throw new ApiError(400, "Video file is required");
+        }
 
-     if (typeof tags === "string") {
-     tags = tags
-    .split(",")
-    .map(t => t.trim())
-    .filter(Boolean);
-}
-    if(!video_path)
-    {
-        throw new ApiError(400,"video file is required")
+        if (!thumbnail_path) {
+            throw new ApiError(400, "Thumbnail is required");
+        }
+
+        const { title, description } = req.body;
+
+        if (!title?.trim() || !description?.trim()) {
+            throw new ApiError(400, "Title and description are required");
+        }
+
+        let tags = req.body.tags || [];
+        if (typeof tags === "string") {
+            tags = tags.split(",").map((tag) => tag.trim()).filter(Boolean);
+        }
+        if (!Array.isArray(tags)) {
+            throw new ApiError(400, "Tags must be a list or comma-separated string");
+        }
+
+        const members_only =
+            req.body.members_only === "true" || req.body.members_only === true;
+
+        source_key = await upload_to_minio(video_path, "incoming", {
+            bucket: STAGING_BUCKET,
+        });
+        if (!source_key) {
+            throw new ApiError(500, "Could not store original video");
+        }
+
+        thumbnail_key = await upload_to_minio(thumbnail_path, "thumbnail");
+        if (!thumbnail_key) {
+            throw new ApiError(500, "Could not store thumbnail");
+        }
+
+        video_record_write_started = true;
+        const video = await Video.create({
+            video_file: null,
+            thumbnail: thumbnail_key,
+            title: title.trim(),
+            description: description.trim(),
+            duration: 0,
+            owner: req.user._id,
+            tags,
+            members_only,
+            source_key,
+            processing_status: "queued",
+            email_status: "none",
+            is_published: false,
+        });
+        return res.status(202).json(
+            new ApiResponse(
+                202,
+                {
+                    videoId: video._id,
+                    processing_status: video.processing_status,
+                },
+                "Upload accepted. Video processing has been queued."
+            )
+        );
+    } finally {
+        for (const local_path of [video_path, thumbnail_path]) {
+            if (!local_path) continue;
+            try {
+                await fs.rm(local_path, { force: true });
+            } catch (error) {
+                console.error("Could not remove temporary upload:", error.message);
+            }
+        }
+
+        // A failed Mongo response can be ambiguous: the insert may have committed
+        // even if the client did not receive its acknowledgement. Keep the objects
+        // once the insert starts so a queued record cannot point to deleted files.
+        if (!video_record_write_started) {
+            for (const [bucket, key] of [
+                [STAGING_BUCKET, source_key],
+                [PUBLIC_BUCKET, thumbnail_key],
+            ]) {
+                if (!key) continue;
+                try {
+                    await remove_minio_object(bucket, key);
+                } catch (error) {
+                    console.error("Could not remove orphaned upload:", error.message);
+                }
+            }
+        }
     }
-
-    if(!thumbnail_path)
-    {
-        throw new ApiError(400,"thumbnail is required")
-    }
-    
-    const {title,description}=req.body;
-
-    if(!title || !description)
-    {
-        throw new ApiError(400,"title or description is missing")
-    }
-
-    // Layer 5 step 2: a members-only video's FILE goes to the PRIVATE bucket (served via
-    // presigned URLs); a public video's file goes to the public bucket (served via the CDN).
-    const members_only = req.body.members_only === "true" || req.body.members_only === true;
-
-    const video_key = await upload_to_minio(video_path, "video", {
-        bucket: members_only ? PRIVATE_BUCKET : PUBLIC_BUCKET,
-    });
-    if(!video_key)
-    {
-        throw new ApiError(500,"Video upload failed")
-    }
-
-    // thumbnail is ALWAYS public (shown in listings even for a locked members-only video)
-    const thumbnail_key = await upload_to_minio(thumbnail_path, "thumbnail");
-    if(!thumbnail_key)
-    {
-        throw new ApiError(500,"Thumbnail upload failed")
-    }
-
-    // NOTE: Cloudinary used to hand us the duration for free. MinIO doesn't, so for now
-    // we take it from the request; accurate probing (ffmpeg/ffprobe) arrives in Layer 6.
-    const duration = Number(req.body.duration) || 0;
-    const video=await Video.create({
-        video_file: video_key,     // MinIO object key (private bucket if members_only)
-        thumbnail: thumbnail_key,  // MinIO object key (public bucket)
-        title,
-        description:description,
-        duration,
-        owner:req.user._id,
-        tags: tags,
-        members_only,
-    })
-
-    return res
-    .status(201)
-    .json(new ApiResponse(201,video,"Video uploaded!"))
-})
+});
 
 // ...existing code...
 import { User } from "../models/user.model.js" // <--- added import
@@ -97,13 +144,11 @@ const get_video = asyncHandler(async (req, res) => {
         throw new ApiError(400, "Invalid video ID");
     }
 
-    // Count this view in Redis on EVERY request. This is a WRITE (side-effect), so it
-    // must NOT be cached — otherwise cache-served videos would stop counting views.
-    await register_view(id);
-
     // ---- cache-aside read of the (stable) video metadata ----
     let video = await get_cached_video(id); // 1) try Redis first
+    let cache_miss = false;
     if (!video) {
+        cache_miss = true;
         // 2) cache MISS -> read Mongo (with the owner join)
         const doc = await Video.findById(id)
             .populate("owner", "username full_name avatar");
@@ -112,8 +157,17 @@ const get_video = asyncHandler(async (req, res) => {
         }
         // 3) populate the cache for the next readers (TTL-bounded)
         video = doc.toObject();
+    }
+
+    if (video.processing_status && video.processing_status !== "ready") {
+        throw new ApiError(409, "Video is not ready for playback");
+    }
+    if (cache_miss) {
         await set_cached_video(id, video);
     }
+
+    // Count only requests for videos that are ready to play.
+    await register_view(id);
 
     // Ownership check: compare as strings, because a cached owner._id is a plain
     // string (from JSON), not a mongoose ObjectId, so .equals() wouldn't exist.
@@ -169,12 +223,14 @@ const get_video = asyncHandler(async (req, res) => {
     // thumbnail is always public.
     video.thumbnail = resolve_media_url(video.thumbnail);
 
-    // members-only videos: serve the file from the PRIVATE bucket via a presigned URL,
-    // but only to the owner or a subscriber. Everyone else sees it "locked".
+    // Members-only HLS uses authenticated API routes; legacy direct files retain
+    // presigned URLs. Everyone else sees the video as locked.
     if (video.members_only) {
         const allowed = await can_access_members(req.user, video);
         if (allowed) {
-            video.video_file = await resolve_private_url(video.video_file);
+            video.video_file = is_hls_master_key(video.video_file)
+                ? public_api_url(`/api/v1/videos/${id}/hls/master.m3u8`)
+                : await resolve_private_url(video.video_file);
             video.locked = false;
         } else {
             video.video_file = null;
@@ -186,6 +242,39 @@ const get_video = asyncHandler(async (req, res) => {
     }
 
     return res.status(200).json(new ApiResponse(200, { video, is_owner }, "Video fetched"));
+});
+
+const get_video_status = asyncHandler(async (req, res) => {
+    const { id } = req.params;
+
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+        throw new ApiError(400, "Invalid video ID");
+    }
+
+    const video = await Video.findById(id)
+        .select("owner processing_status")
+        .select("+processing_error +email_status");
+
+    if (!video) {
+        throw new ApiError(404, "Video not found");
+    }
+
+    if (String(video.owner) !== String(req.user._id)) {
+        throw new ApiError(403, "Only the owner can view processing status");
+    }
+
+    return res.status(200).json(
+        new ApiResponse(
+            200,
+            {
+                videoId: video._id,
+                processing_status: video.processing_status || "ready",
+                processing_error: video.processing_error || null,
+                email_status: video.email_status || "none",
+            },
+            "Video status fetched"
+        )
+    );
 });
 
 const toggle_like=asyncHandler(async(req,res)=>{
@@ -290,9 +379,16 @@ const stream_video=asyncHandler(async(req,res)=>{
 
     // view counting now happens ONCE in get_video (via Redis); streaming the bytes
     // is no longer a second +1. So here we just read the fields we need.
-    const video = await Video.findById(id).select("video_file owner members_only");
+    const video = await Video.findById(id)
+        .select("video_file owner members_only processing_status is_published");
     if(!video) {
         throw new ApiError(404,"Video not found");
+    }
+    if (
+        (video.processing_status && video.processing_status !== "ready") ||
+        !video.is_published
+    ) {
+        throw new ApiError(409, "Video is not ready for playback");
     }
 
     // Layer 5 step 2: decide the URL by visibility, then redirect so the browser streams
@@ -304,7 +400,9 @@ const stream_video=asyncHandler(async(req,res)=>{
         if (!allowed) {
             throw new ApiError(403, "This is a members-only video. Subscribe to watch.");
         }
-        media_url = await resolve_private_url(video.video_file); // presigned, uncached
+        media_url = is_hls_master_key(video.video_file)
+            ? public_api_url(`/api/v1/videos/${id}/hls/master.m3u8`)
+            : await resolve_private_url(video.video_file); // legacy MP4
     } else {
         media_url = resolve_media_url(video.video_file);         // stable public CDN URL
     }
@@ -313,6 +411,76 @@ const stream_video=asyncHandler(async(req,res)=>{
         return res.redirect(media_url);
     }
     throw new ApiError(404, "Media not found");
+});
+
+const stream_hls_master = asyncHandler(async (req, res) => {
+    const { id } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+        throw new ApiError(400, "Invalid video ID");
+    }
+
+    const video = await Video.findById(id).select(
+        "video_file owner members_only processing_status is_published"
+    );
+    if (!video) throw new ApiError(404, "Video not found");
+    if (video.processing_status !== "ready" || !video.is_published) {
+        throw new ApiError(409, "Video is not ready for playback");
+    }
+    if (!is_hls_master_key(video.video_file)) {
+        throw new ApiError(404, "HLS playlist not found");
+    }
+
+    if (!video.members_only) {
+        return res.redirect(public_media_url(video.video_file));
+    }
+
+    if (!(await can_access_members(req.user, video))) {
+        throw new ApiError(403, "This is a members-only video. Subscribe to watch.");
+    }
+
+    await stream_private_hls_object(res, video.video_file);
+});
+
+const stream_hls_asset = asyncHandler(async (req, res) => {
+    const { id, variant, asset } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+        throw new ApiError(400, "Invalid video ID");
+    }
+
+    const video = await Video.findById(id).select(
+        "video_file owner members_only processing_status is_published streaming_variants"
+    );
+    if (!video) throw new ApiError(404, "Video not found");
+    if (video.processing_status !== "ready" || !video.is_published) {
+        throw new ApiError(409, "Video is not ready for playback");
+    }
+    if (!is_hls_master_key(video.video_file)) {
+        throw new ApiError(404, "HLS asset not found");
+    }
+
+    const valid_variant = video.streaming_variants.some(
+        (rendition) => rendition.name === variant
+    );
+    const valid_asset =
+        asset === "playlist.m3u8" || /^segment-\d{5,}\.ts$/.test(asset);
+    if (!valid_variant || !valid_asset) {
+        throw new ApiError(404, "HLS asset not found");
+    }
+
+    const output_prefix = video.video_file.slice(
+        0,
+        video.video_file.lastIndexOf("/")
+    );
+    const object_key = `${output_prefix}/${variant}/${asset}`;
+    if (!video.members_only) {
+        return res.redirect(public_media_url(object_key));
+    }
+
+    if (!(await can_access_members(req.user, video))) {
+        throw new ApiError(403, "This is a members-only video. Subscribe to watch.");
+    }
+
+    await stream_private_hls_object(res, object_key);
 });
 
 
@@ -373,8 +541,11 @@ const search_videos = asyncHandler(async (req, res) => {
 export {
     upload_video,
     get_video,
+    get_video_status,
     toggle_like,
     toggle_dislike,
     stream_video,
+    stream_hls_master,
+    stream_hls_asset,
     search_videos
 }

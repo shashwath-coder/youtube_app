@@ -12,18 +12,20 @@ const USE_SSL = process.env.MINIO_USE_SSL === "true";
 const ACCESS_KEY = process.env.MINIO_ACCESS_KEY || "minioadmin";
 const SECRET_KEY = process.env.MINIO_SECRET_KEY || "minioadmin";
 
-// Two buckets with different policies:
+// Buckets with different policies:
 //  - PUBLIC_BUCKET  ("videos")  -> public-read; served via the Nginx CDN cache as stable URLs
-//  - PRIVATE_BUCKET ("members") -> private; served ONLY via short-lived presigned URLs
+//  - PRIVATE_BUCKET ("members") -> private; HLS goes through membership-checked API routes
+//  - STAGING_BUCKET ("video-uploads") -> private originals waiting for transcoding
 export const PUBLIC_BUCKET = process.env.MINIO_BUCKET || "videos";
 export const PRIVATE_BUCKET = process.env.MINIO_PRIVATE_BUCKET || "members";
+export const STAGING_BUCKET = process.env.MINIO_STAGING_BUCKET || "video-uploads";
 
 // base URL the browser uses for public media. Points at NGINX (not MinIO) so the
 // files are cached at the edge. e.g. http://localhost:8080/media/<key>
 const MEDIA_BASE = (process.env.MEDIA_BASE_URL || "http://localhost:8080").replace(/\/+$/, "");
 
 // the client the APP uses to upload/delete (talks to "minio:9000" inside Docker)
-const minio = new Client({
+export const minio = new Client({
   endPoint: INTERNAL_ENDPOINT,
   port: INTERNAL_PORT,
   useSSL: USE_SSL,
@@ -62,19 +64,35 @@ const content_type_for = (ext) => {
 // pass { bucket: PRIVATE_BUCKET } to store a members-only (private) object.
 export const upload_to_minio = async (local_file_path, prefix = "misc", { bucket = PUBLIC_BUCKET } = {}) => {
   if (!local_file_path) return null;
+  const ext = path.extname(local_file_path);
+  const key = `${prefix}/${randomUUID()}${ext}`;
+
   try {
-    const ext = path.extname(local_file_path);
-    const key = `${prefix}/${randomUUID()}${ext}`;
     await minio.fPutObject(bucket, key, local_file_path, {
       "Content-Type": content_type_for(ext),
     });
-    fs.unlinkSync(local_file_path); // drop the temp file after a successful upload
-    return key;
   } catch (e) {
     console.error("upload_to_minio failed:", e.message);
-    try { fs.unlinkSync(local_file_path); } catch {}
+    try {
+      fs.unlinkSync(local_file_path);
+    } catch (cleanupError) {
+      console.error("upload temp cleanup failed:", cleanupError.message);
+    }
     return null;
   }
+
+  try {
+    fs.unlinkSync(local_file_path);
+  } catch (cleanupError) {
+    console.error("upload temp cleanup failed:", cleanupError.message);
+  }
+
+  return key;
+};
+
+export const remove_minio_object = async (bucket, key) => {
+  if (!bucket || !key) return;
+  await minio.removeObject(bucket, key);
 };
 
 // the stable, cacheable PUBLIC url for a key (no signing — the bucket is public-read).
@@ -83,6 +101,9 @@ export const public_media_url = (key) => {
   if (!key) return key;
   return `${MEDIA_BASE}/media/${key}`;
 };
+
+export const public_api_url = (path) =>
+  `${MEDIA_BASE}${path.startsWith("/") ? path : `/${path}`}`;
 
 // a time-limited, browser-reachable download URL for a PRIVATE object (default 1h).
 export const get_presigned_get_url = async (key, expiry_seconds = 3600, bucket = PRIVATE_BUCKET) => {
@@ -104,7 +125,7 @@ export const resolve_media_url = (value) => {
   return public_media_url(value);                 // MinIO key -> stable /media/<key>
 };
 
-// resolve a PRIVATE (members-only) key to a short-lived presigned URL.
+// resolve a legacy/direct PRIVATE (members-only) key to a short-lived presigned URL.
 //  - legacy Cloudinary values stay as-is
 //  - MinIO keys -> presigned URL from the private bucket
 export const resolve_private_url = async (value, expiry_seconds = 3600) => {

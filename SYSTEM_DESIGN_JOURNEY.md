@@ -26,9 +26,14 @@
 viewer ──► Nginx ────────┤                           ├──┬──► MongoDB replica set "rs0" (Layer 4):
           (Layer 3)      └────► server (replica B) ─┘   │       PRIMARY ──► SECONDARY 1
                                                         │               └─► SECONDARY 2   (auto-failover)
-                                                        └──► Redis (counters + metadata cache)
+                                                        ├──► Redis (counters + metadata cache + BullMQ)
+                                                        └──► MinIO (Layer 5 media)
 
-actual video/image files live on Cloudinary (already a CDN) — never on our server or in Redis
+maintenance worker ──► MongoDB task records + BullMQ queues + periodic view flush
+video worker ────────► BullMQ ──► FFmpeg ──► MinIO (private staging → processed output)
+email worker ────────► BullMQ ──► SMTP provider
+
+actual media files live in MinIO; Redis holds counters, cache entries, and small job payloads
 ```
 
 | Layer | What | Status |
@@ -39,7 +44,7 @@ actual video/image files live on Cloudinary (already a CDN) — never on our ser
 | 3 | Nginx + 2 backend replicas | ✅ done |
 | 4 | MongoDB replication (3-node replica set) | ✅ done |
 | 5 | Self-hosted storage (MinIO/S3) + CDN cache + members-only | 🚧 step 2 building (CDN cache + avatar migration + members-only; transcoding → Layer 6) |
-| 6 | Queue + dedicated worker (incl. moving the view-flusher here) | ⬜ planned |
+| 6 | BullMQ + dedicated workers (transcoding, email, view flush) | ✅ implemented; runtime verification pending |
 | 7+ | Observability, CI/CD, Kubernetes | ⬜ planned |
 
 ### Roadmap (pointwise) — what's implemented & what's next
@@ -52,13 +57,140 @@ actual video/image files live on Cloudinary (already a CDN) — never on our ser
 4. **Layer 3 — Nginx + 2 backend replicas.** Server scaled to 2 stateless replicas; Nginx reverse-proxy load-balances via Docker DNS + the variable-in-`proxy_pass` trick. *Learned: horizontal scaling, statelessness, reverse proxy, round-robin, L7 vs DNS load balancing.*
 5. **Layer 4 — MongoDB replication (3-node replica set).** Primary + 2 secondaries with auto-failover/elections; `search_videos` reads routed to a secondary; `w:majority` for likes/uploads, `w:1` for the view-flush. *Learned: replication, oplog, elections/majority, read preference, write concern.*
 
+**✅ Recently implemented**
+
+6. **Layer 5 — Self-hosted storage (MinIO/S3) + CDN cache + members-only.** 🚧 *in progress.* **Step 1 done:** MinIO object storage + presigned serving. **Step 2 (building):** Nginx CDN cache for public media, avatar/cover full-replace, and a members-only feature (private bucket + subscription-gated playback). Background HLS rendition transcoding is in Layer 6. *Teaches: object storage, presigned URLs, CDN caching, presign-vs-cache trade-off, auth-at-app vs access-at-storage.*
+7. **Layer 6 — BullMQ + dedicated workers.** The API stores originals in private MinIO staging and records a queued video in MongoDB; the maintenance process dispatches durable pending work to BullMQ; a video worker probes/transcodes with FFmpeg and publishes only completed outputs; an email worker sends the ready notification; the maintenance process owns the periodic view flush. Failed jobs retry with backoff, and status is available from the owner-only video status endpoint. *Learn: async processing, producer/consumer, durable dispatch, retries, idempotency limits, work isolation.*
+
 **⬜ Next up**
 
-6. **Layer 5 — Self-hosted storage (MinIO/S3) + CDN cache + members-only.** 🚧 *in progress.* **Step 1 done:** MinIO object storage + presigned serving. **Step 2 (building):** Nginx CDN cache for public media, avatar/cover full-replace, and a members-only feature (private bucket + subscription-gated presigned URLs). **Transcoding** deferred to Layer 6. *Teaches: object storage, presigned URLs, CDN caching, presign-vs-cache trade-off, auth-at-app vs access-at-storage.*
-7. **Layer 6 — Message queue + dedicated worker.** BullMQ/RabbitMQ + a worker for async jobs (transcoding, emails); move the view-flusher here out of every replica. *Learn: async processing, producer/consumer, retries/decoupling.*
 8. **Layer 7+ — Observability, CI/CD, Kubernetes.** Logs/metrics/dashboards (Prometheus/Grafana), GitHub Actions pipeline, K8s orchestration (auto-scaling, self-healing, rolling deploys).
 
 **🔧 Side fixes (whenever):** JWT refresh bug (`new_refresh_token` is `undefined`) + `this.fullname` typo in `generate_access_token`.
+
+---
+
+## Layer 6 — BullMQ + dedicated workers
+
+**Problem:** FFmpeg transcoding and email-provider calls are slow and unpredictable. Running them inside an upload request holds the HTTP request open and ties up API capacity.
+
+**Concept:** *Producer/consumer with durable work state.* The upload API stores the original in MinIO's private `video-uploads` bucket, creates a MongoDB video record in `queued` state, and quickly responds with `202 Accepted`. The dedicated maintenance process polls MongoDB and enqueues the small job payload in BullMQ/Redis. MongoDB is the durable source of pending work, so a temporary Redis outage does not lose the accepted request; the next poll can enqueue it.
+
+```text
+client ─► API ─► private MinIO original + MongoDB queued record
+                    │
+maintenance ────────┴─► BullMQ/Redis
+                           ├─► video worker ─► ffprobe/FFmpeg ─► MinIO output
+                           └─► email worker ─► SMTP provider
+
+maintenance worker also owns the periodic Redis-view → MongoDB flush
+```
+
+### Decisions
+
+| Decision | Choice | Why |
+|---|---|---|
+| Queue technology | BullMQ on the existing Redis | Keeps the layer focused and avoids introducing RabbitMQ as another service. |
+| Queue payload | Video ID only | The video bytes stay in MinIO; Redis should hold job metadata, not media. |
+| Durable pending work | MongoDB state + periodic dispatcher | If API-side Redis enqueueing were a second write after MongoDB, a crash between writes could strand the record. The dispatcher retries from the durable record. |
+| Original storage | Private staging bucket | Neither public uploads nor members-only originals become publicly accessible before processing. |
+| Worker isolation | Separate video, email and maintenance services | CPU-heavy FFmpeg work does not share the API event loop; email backlog is independent; one maintenance process owns flushing. |
+| Video publication | `is_published=false` until the output is uploaded and the record transitions to `ready` | Search/recommendation/feed queries already filter published videos; this prevents them from exposing a partial upload. |
+| Transcode format | HLS VOD with H.264/AAC renditions up to 1080p | The master playlist lets an HLS player switch renditions; source videos are never upscaled. |
+
+### Flow and code
+
+- [`src/controllers/video.controllers.js`](src/controllers/video.controllers.js) stores the original and thumbnail, inserts the queued record, returns `202`, and provides the authenticated owner-only `GET /api/v1/videos/:id/status` route.
+- [`src/models/video.model.js`](src/models/video.model.js) stores processing/email statuses and keeps source keys/tokens out of ordinary query projections.
+- [`src/workers/layer6.js`](src/workers/layer6.js) has three launch roles: `video`, `email`, and `maintenance`. Video and email jobs retry up to three times with exponential backoff; processing tokens prevent an obsolete video attempt from publishing over the current attempt.
+- The video worker probes dimensions, creates a 240p/360p/480p/720p/1080p ladder capped by the source resolution, writes six-second HLS segments and playlists, then uploads all outputs before publishing the master playlist key.
+- [`src/utils/hls.js`](src/utils/hls.js) chooses even-sized renditions and builds the HLS master playlist. `streaming_variants` in the video record gives clients labels and dimensions for a quality selector.
+- Public HLS objects use the existing `/media/` CDN path. Private HLS playlists and segments use authenticated API routes so every request still checks channel membership; a single MinIO presigned URL would not authorize all child segments.
+- [`docker-compose.yml`](docker-compose.yml) runs one maintenance service and separate video/email workers. FFmpeg is installed in the app image by [`Dockerfile`](Dockerfile).
+- `npm start` and worker scripts preload `.env` before modules construct Redis/MinIO clients.
+
+**Player note:** this repository contains the backend, not the web player. The frontend must use an HLS-capable player such as hls.js (or native HLS where available). hls.js selects quality automatically by default; the UI can list `hls.levels` and set `hls.currentLevel` for a manual quality choice. For private streams, configure its requests to include the login cookie (`xhr.withCredentials = true`) and set `CORS_ORIGIN` to the exact frontend origin (not `*`). The video element's `waiting`/`playing` events can drive a buffering indicator.
+
+```js
+const hls = new Hls({
+  xhrSetup(xhr) {
+    xhr.withCredentials = true; // required for private HLS API requests
+  },
+});
+hls.loadSource(video.video_file);
+hls.attachMedia(videoElement);
+
+// Auto quality is the default. For a quality menu, show hls.levels and set:
+hls.currentLevel = selectedLevelIndex; // use -1 to return to automatic
+
+videoElement.addEventListener("waiting", showBuffering);
+videoElement.addEventListener("playing", hideBuffering);
+```
+
+### Media concepts: re-encoding, MP4, HLS and DASH
+
+| Term | Meaning |
+|---|---|
+| **Codec** | How audio/video is compressed. Examples: H.264 video and AAC audio. |
+| **Container** | A file format that holds encoded audio/video tracks and timing information. MP4 is a container; it is not itself a codec. |
+| **Re-encoding (transcoding)** | FFmpeg decodes the uploaded media and encodes it again using chosen codecs/settings. This can improve compatibility or change size/bitrate, and may reduce quality. It does **not** automatically create several resolutions. |
+| **Packaging** | Arranging encoded media for delivery: for example, one MP4 file, or HLS/DASH playlists plus segments. FFmpeg only does the requested output; it does not automatically choose HLS or DASH. |
+
+#### The earlier, single-MP4 flow
+
+Before the HLS change, FFmpeg produced one H.264/AAC MP4, generally at the uploaded video's dimensions (rounded to even values). It did **not** create separate 240p/360p/720p versions:
+
+```text
+uploaded original → FFmpeg re-encodes once → one MP4 in MinIO → browser plays that MP4
+```
+
+The `+faststart` MP4 setting puts playback metadata near the beginning. The browser can then start after receiving enough file data instead of waiting for the entire file. It buffers **bytes** and decodes them into frames; it does not download one frame at a time. HTTP range requests can also fetch a part of the file when seeking. This is progressive playback of one quality, not adaptive quality switching.
+
+#### The current, multi-rendition HLS flow
+
+The current worker makes a separate encoded rendition for each supported resolution, packages each as short segments, and writes a master playlist that lists the renditions:
+
+```text
+uploaded original
+  → FFmpeg encodes 240p / 360p / 480p / ... (up to the source resolution)
+  → HLS variant playlists + segments
+  → worker writes master.m3u8
+  → MinIO stores the HLS output
+```
+
+**HLS** uses `.m3u8` playlists; **MPEG-DASH** uses an `.mpd` manifest. Both can describe segmented media and multiple renditions. This project currently implements HLS, not DASH. Multiple renditions plus a capable player enable **adaptive bitrate (ABR)**: the player estimates connection speed and buffer health, then chooses a suitable rendition at segment boundaries. The viewer can also select a quality manually. A single-rendition HLS stream would be segmented, but would not provide quality adaptation.
+
+An HLS-capable player is the playback software—not a separate program the viewer normally installs. A website can include hls.js, which uses the browser's regular `<video>` element; some browsers, including Safari, support HLS natively. YouTube supplies its own player code in its website/app. The player reads the playlist, requests segments, selects quality, and can report buffering so the UI can show a loading indicator.
+
+### How Compose starts and connects the workers
+
+[`x-layer6-worker`](docker-compose.yml#L1) is a reusable YAML settings template, **not a container**. `&layer6-worker` names the template; `<<: *layer6-worker` merges those settings into each worker service. Each service starts a separate container with its own command:
+
+```yaml
+video-worker:
+  <<: *layer6-worker
+  command: ["npm", "run", "worker:video"]
+```
+
+The matching npm scripts pass `video`, `email`, or `maintenance` to [`layer6.js`](src/workers/layer6.js#L38). Docker Compose provides service-name DNS, so workers connect to `redis`, `minio`, and `mongo1` by service name; `localhost` inside a worker would mean that worker container itself.
+
+### Job hand-off, in order
+
+1. The maintenance role runs [`dispatchPending`](src/workers/layer6.js#L439), finds queued records in MongoDB, and calls `videoQueue.add("transcode", { videoId })`.
+2. The video role registers a BullMQ `Worker` for `VIDEO_QUEUE` and gives it [`processVideo`](src/workers/layer6.js#L214) as the job handler. BullMQ calls that handler when it assigns a queued job; video concurrency is `1`, so it handles one video at a time.
+3. On success, `processVideo` marks the video ready and its email status queued. A later maintenance scan adds a `video-ready` job to the email queue.
+4. The email role registers a `Worker` for `EMAIL_QUEUE`; BullMQ calls [`processEmail`](src/workers/layer6.js#L349). Email concurrency is `3`, so it can process up to three jobs at once.
+
+If a handler throws, BullMQ retries according to the job's attempts and backoff settings. The email token identifies the current processing attempt: it prevents a stale attempt from overwriting a newer attempt's database status. It cannot guarantee that an email provider won't deliver a duplicate if the worker crashes after sending.
+
+### Guarantees and trade-offs
+
+- `202 Accepted` means the file and queued record were saved; it does not mean the video is immediately playable. The client polls status until `ready` or `failed`.
+- Queue delivery is retryable and effectively **at least once**, not exactly once. Video publication is guarded by a processing token. An email can be delivered twice if the provider accepted it but the worker crashed before saving `sent`; exactly-once email requires provider idempotency support.
+- Originals are deleted from staging after successful publication. Failed videos keep their source for diagnosis/manual recovery; define a retention policy before production use.
+- If the MongoDB insert response is ambiguous after the upload, the API preserves the MinIO objects so an accepted record cannot point at deleted files. A cleanup/lifecycle policy is still needed for truly unreferenced objects.
+- The view flusher now runs in maintenance, not in every API replica. Its existing Redis `GETDEL` followed by MongoDB `$inc` is still loss-tolerant rather than transactionally exactly once; a crash between those operations can lose a batch.
+- Configure real SMTP credentials in the ignored `.env`, verify `docker compose config`, and exercise video upload, success, and failure cases before relying on this setup. Docker runtime verification is not implied by the code change.
 
 ---
 
@@ -103,7 +235,7 @@ actual video/image files live on Cloudinary (already a CDN) — never on our ser
 | Decision | Options | Best choice | Why |
 |---|---|---|---|
 | Redis in compose | build / official image | **`image: redis:7`** | same logic as Mongo — standard product. |
-| Reset the counter on flush without losing mid-flush views | `GET` then `SET 0` / `DEL` first / **atomic `GETDEL`** | **`GETDEL`** | reads *and* clears in one atomic step; views arriving during the flush land on a fresh key from 0 → **zero lost views**. `GET`+`SET` has a race; `DEL` first throws the value away. |
+| Reset the counter on flush without losing concurrent increments | `GET` then `SET 0` / `DEL` first / **atomic `GETDEL`** | **`GETDEL`** | reads *and* clears in one atomic step; views arriving during the flush land on a fresh key. `GET`+`SET` has a race; `DEL` first throws the value away. A crash or MongoDB failure after `GETDEL` can still lose the drained batch. |
 | Where to count a view | both `get_video` & `stream_video` / once | **once, in `get_video`** | fixes the old double-count. |
 
 ### Key code — [`src/utils/views.js`](src/utils/views.js)
@@ -123,9 +255,9 @@ export const register_view = async (video_id) => {
 The atomic flush — open [`src/utils/views.js`](src/utils/views.js) (lines 85–93):
 
 ```js
-        // GETDEL = read the value AND delete it in ONE atomic step.
-        // This is the fix for option-C: any view that arrives during the flush
-        // lands on a fresh key starting at 0, so no views are ever lost.
+        // GETDEL atomically takes this batch; concurrent views increment a fresh key.
+        // A crash after GETDEL but before MongoDB acknowledges the increment can lose
+        // this batch, which is an accepted limitation of the approximate view counter.
         const count_str = await redis.getdel(key);
         const count = count_str ? parseInt(count_str, 10) : 0;
         if (!count) continue;
@@ -136,7 +268,7 @@ The atomic flush — open [`src/utils/views.js`](src/utils/views.js) (lines 85�
 
 Read total = Mongo baseline + Redis pending (so users see the right number even before a flush).
 
-**Tradeoff (and why it's fine):** if Redis dies before a flush, you lose up to ~30s of view counts. **Acceptable for views** (nobody's harmed). **NOT acceptable for payments** — money needs durability + ACID, so that same pattern would be wrong there.
+**Tradeoff (and why it's fine):** if Redis dies before a flush, or the flusher crashes after `GETDEL` and before MongoDB acknowledges its increment, you can lose pending view counts. **Acceptable for views** (nobody's harmed). **NOT acceptable for payments** — money needs durability + ACID, so that same pattern would be wrong there.
 
 **Payoff:** putting the counter in Redis (shared, external) is *exactly* what makes horizontal scaling work in Layer 3. See the contrast at the bottom of Layer 3.
 
@@ -203,7 +335,7 @@ Usage Examples & Trade-offs
 | Decision | Options | Best choice | Why |
 |---|---|---|---|
 | Why is it safe to send a user's requests to any replica? | sticky sessions / Mongo copies into memory / **statelessness** | **statelessness** | identity is in the **JWT**; shared state (views, cache) is in **Redis/Mongo**; nothing unique lives in a replica's memory, so any replica can serve any request. |
-| The view-flusher runs in every replica | leave it / env-flag one replica / dedicated worker | **leave it for now** (move to a worker in Layer 6) | `GETDEL` is atomic → no double-count even with N flushers; only downside is redundant scanning, negligible at this scale. Alternatives: env flag, Redis distributed lock (leader election), or a dedicated worker (cleanest, Layer 6). |
+| The view-flusher runs in every replica | leave it / env-flag one replica / dedicated worker | **dedicated maintenance worker** (Layer 6) | A single maintenance process avoids redundant scans and avoids overlapping flushers. The process still needs monitoring/restart behavior; `GETDEL` alone does not make the MongoDB write exactly once. |
 
 ### The payoff — *this is the whole point of Layers 2 & 2b*
 
@@ -295,37 +427,37 @@ docker start videotube-mongo1       # it rejoins as a secondary
 - **Object storage (MinIO)** — a self-hosted, **S3-compatible** blob store. Files = **objects** in **buckets**, each with a **key** (its name). MinIO is *software you run* (data on *your* disk) — not a vendor holding your data, and the S3 API is portable across providers → the opposite of lock-in.
 - **Presigned URLs** — the app *authorizes* (mints a time-limited signed link); the **browser fetches bytes directly** from MinIO. The app never becomes a byte-pipe.
 - **CDN** — edge cache for files (same principle as Redis caching, but for big files, geographically). Simulated locally with an Nginx caching proxy. *(pending)*
-- **Transcoding** — ffmpeg → multiple resolutions + HLS/DASH chunks for adaptive streaming. Slow/CPU-heavy → **deferred to Layer 6's worker**.
+- **Transcoding** — FFmpeg work is slow/CPU-heavy, so it runs asynchronously in the **Layer 6 video worker**. The first implementation emits one H.264/AAC MP4; adaptive HLS/DASH renditions remain future work.
 
 ### Decisions
 
 | Decision | Chosen | Why |
 |---|---|---|
-| Scope (transcoding now or later) | **defer transcoding to Layer 6** | it's slow + CPU-heavy; must run async in a worker, not block the upload request. Keeps this layer deployable. |
-| How bytes move | **presigned URLs** | app only signs; browser talks to MinIO directly → scalable, app isn't a pipe. |
+| Scope (transcoding) | **HLS VOD renditions in Layer 6** | FFmpeg is CPU-heavy, so upload stores a private original and returns while the worker creates switchable renditions and playlists. |
+| How bytes move | **public CDN URLs; private HLS through membership-checked API routes** | Public media avoids the API byte path. Private manifests and segments are authorized individually; legacy direct files can still use presigned URLs. |
 | Replace vs coexist with Cloudinary | **full replace** (staged) | cleanest end-state, no two-storage "split brain". Staged: video/thumbnail first, avatars next. |
 | CDN (local) | **Nginx caching proxy in front of MinIO** *(pending)* | teaches edge-caching with no cloud account. |
 
 ### Key code (step 1)
 
-- [`src/utils/storage.js`](src/utils/storage.js) — the S3 client + helpers. Two clients: an **internal** one (`minio:9000`) for uploads, and a **public** one (`localhost:9000`) used *only* to mint presigned URLs the browser can reach. `resolve_media_url` returns legacy Cloudinary URLs as-is but presigns bare MinIO keys (so old videos keep working):
+- [`src/utils/storage.js`](src/utils/storage.js) — the S3 client + helpers. The internal client (`minio:9000`) uploads objects. `resolve_media_url` returns legacy Cloudinary URLs unchanged and turns public MinIO keys into stable Nginx `/media/` URLs. Legacy private MP4s use short-lived presigned URLs; new private HLS goes through membership-checked API routes:
 ```js
-export const resolve_media_url = async (value) => {
+export const resolve_media_url = (value) => {
   if (!value) return value;
   if (/^https?:\/\//i.test(value)) return value; // legacy Cloudinary URL
-  return (await get_presigned_get_url(value)) || value; // MinIO key -> presigned URL
+  return public_media_url(value); // MinIO key -> stable public CDN URL
 };
 ```
-- [`docker-compose.yml`](docker-compose.yml) — a `minio` service (API `9000`, console `9001`, `minio_data` volume) + a one-shot `minio-init` (via `mc`) that creates the `videos` bucket. `server` now also waits on `minio-init`, and gets `MINIO_*` env (note `MINIO_PUBLIC_ENDPOINT=localhost` — the browser can't resolve `minio`).
-- [`src/controllers/video.controllers.js`](src/controllers/video.controllers.js) — `upload_video` stores the MinIO **key** in `video_file`/`thumbnail`; `get_video` and `stream_video` call `resolve_media_url` to hand the browser a presigned URL.
+- [`docker-compose.yml`](docker-compose.yml) — MinIO has a public `videos` bucket, private `members` bucket, and private `video-uploads` staging bucket created by `minio-init`.
+- [`src/controllers/video.controllers.js`](src/controllers/video.controllers.js) — upload stores the original key in `source_key` and the public thumbnail key in `thumbnail`. Once transcoding succeeds, the worker stores the final public/private output key in `video_file`; playback resolves that key according to visibility.
 
 ### The presigned-in-Docker gotcha (important)
-A presigned URL embeds the host it was signed for. If we signed with the internal name `minio:9000`, the **browser couldn't resolve it**. So `storage.js` keeps a *second* client bound to `MINIO_PUBLIC_ENDPOINT=localhost:9000` purely for minting URLs. The bucket stays **private** — presigned URLs are what grant temporary read access.
+A presigned URL embeds the host it was signed for. If we signed with the internal name `minio:9000`, the **browser couldn't resolve it**. So `storage.js` keeps a *second* client bound to `MINIO_PUBLIC_ENDPOINT=localhost:9000` purely for minting URLs. The `members` bucket stays **private**; public media uses stable URLs routed through Nginx's cache.
 
-### Pending (step 2 + Layer 6)
+### Pending (step 2)
 - Nginx caching proxy as the "CDN" in front of MinIO.
 - Avatars/cover images → MinIO (completes "full replace"); ripples into the user-profile aggregation pipelines.
-- Duration via ffprobe + transcoding → **Layer 6** (worker).
+- Duration probing via ffprobe and adaptive HLS rendition transcoding are implemented in **Layer 6**. DASH packaging remains future work.
 
 **Payoff:** you now own storage + delivery with open-source parts and can articulate **build-vs-buy** vs a managed service — a stronger story than "I called Cloudinary's API."
 
@@ -560,7 +692,7 @@ The presigned URL solves **both**: a reachable host **and** a valid signature.
 
 ## Interview one-liners (the payoffs, condensed)
 
-- "Views wrote to Mongo on every playback — a hot-key bottleneck. I moved the counter to Redis and flush to Mongo every 30s with an atomic `GETDEL`, so no views are lost mid-flush."
+- "Views wrote to Mongo on every playback — a hot-key bottleneck. I moved the counter to Redis and flush to Mongo every 30s with an atomic `GETDEL`, preventing race loss from concurrent increments; a crash between `GETDEL` and MongoDB can still lose a batch."
 - "`get_video` joined to users on every view, so I added cache-aside in Redis with a 60s TTL and active invalidation on like/dislike."
 - "Because identity is in the JWT and shared state is in Redis/Mongo, the app is stateless — so scaling to N replicas behind Nginx was a config change, not a rewrite."
 - "A view-count can lose ~30s on a Redis crash, which is fine; I'd never use write-behind for payments because money needs durability."

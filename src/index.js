@@ -2,7 +2,6 @@
 import dotenv from "dotenv"//very very important so tht all the env variables are available evrywhere in the code
 import connectDB from "./db/index.js"
 import {app} from "./app.js"
-import { start_view_flusher } from "./utils/views.js"
 
 
 /* import mongoose from "mongoose"
@@ -20,8 +19,6 @@ connectDB()// this is a async await call, and async await will always return pro
     app.listen(process.env.PORT||8000,()=>{
         console.log(`server is running on PORT ${process.env.PORT}`);
     })
-    // begin periodic Redis -> Mongo view flushing
-    start_view_flusher();
 })
 .catch((error)=>
 {

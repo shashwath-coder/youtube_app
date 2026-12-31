@@ -5,7 +5,11 @@
   "type": "module",
   "scripts": {
     "dev": "nodemon -r dotenv/config --experimental-json-modules src/index.js",
-    "start": "node src/index.js"
+    "start": "node -r dotenv/config src/index.js",
+    "test": "node --test",
+    "worker:video": "node -r dotenv/config src/workers/layer6.js video",
+    "worker:email": "node -r dotenv/config src/workers/layer6.js email",
+    "worker:maintenance": "node -r dotenv/config src/workers/layer6.js maintenance"
   },
   "keywords": [
     "javascript",
@@ -20,6 +24,7 @@
   },
   "dependencies": {
     "bcrypt": "^6.0.0",
+    "bullmq": "^6.9.3",
     "cloudinary": "^2.8.0",
     "cookie-parser": "^1.4.7",
     "cors": "^2.8.5",
@@ -30,6 +35,7 @@
     "minio": "^8.0.1",
     "mongoose": "^8.19.2",
     "mongoose-aggregate-paginate-v2": "^1.1.4",
-    "multer": "^2.0.2"
+    "multer": "^2.5.0",
+    "nodemailer": "^11.4.1"
   }
 }

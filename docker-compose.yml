@@ -1,3 +1,31 @@
+x-layer6-worker: &layer6-worker
+  build: .
+  restart: unless-stopped
+  environment:
+    PORT: "8000"
+    DB_URL: mongodb://mongo1:27017,mongo2:27017,mongo3:27017/?replicaSet=rs0
+    REDIS_URL: redis://redis:6379
+    MINIO_ENDPOINT: minio
+    MINIO_PORT: "9000"
+    MINIO_USE_SSL: "false"
+    MINIO_ACCESS_KEY: minioadmin
+    MINIO_SECRET_KEY: minioadmin123
+    MINIO_BUCKET: videos
+    MINIO_PRIVATE_BUCKET: members
+    MINIO_STAGING_BUCKET: video-uploads
+    MINIO_PUBLIC_ENDPOINT: localhost
+    MINIO_PUBLIC_PORT: "9000"
+    MEDIA_BASE_URL: http://localhost:8080
+  depends_on:
+    mongo-init:
+      condition: service_completed_successfully
+    redis:
+      condition: service_started
+    minio-init:
+      condition: service_completed_successfully
+  networks:
+    - videotube-net
+
 services:
   # ---- stateful store: MongoDB REPLICA SET "rs0" (Layer 4) ----
   # 3 data-bearing nodes: one PRIMARY (takes writes) + two SECONDARIES (live copies
@@ -65,7 +93,7 @@ services:
     image: redis:7
     container_name: videotube-redis
     restart: unless-stopped
-    command: ["redis-server", "--appendonly", "yes"] # basic persistence so pending views survive a restart
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"] # queue jobs must not be evicted
     ports:
       - "6379:6379" # optional, for inspecting with redis-cli
     volumes:
@@ -74,8 +102,8 @@ services:
       - videotube-net
 
   # ---- object storage: MinIO (S3-compatible) — Layer 5 ----
-  # self-hosted blob store for video/thumbnail files. The bucket stays PRIVATE;
-  # the app hands out time-limited presigned URLs so browsers fetch files directly.
+  # Public files use Nginx media URLs; members-only HLS stays private and passes
+  # through the API's membership-checked playback routes.
   minio:
     image: pgsty/minio:latest
     container_name: videotube-minio
@@ -107,7 +135,8 @@ services:
       - |
         until mc alias set local http://minio:9000 minioadmin minioadmin123 >/dev/null 2>&1; do echo "waiting for minio..."; sleep 2; done;
         mc mb --ignore-existing local/videos;   # PUBLIC bucket: public videos, thumbnails, avatars, covers
-        mc mb --ignore-existing local/members;  # PRIVATE bucket: members-only video files (presigned only)
+        mc mb --ignore-existing local/members;  # PRIVATE bucket: members-only HLS output
+        mc mb --ignore-existing local/video-uploads; # PRIVATE originals waiting for the video worker
         mc anonymous set download local/videos; # make the public bucket readable by anyone (so Nginx can cache it)
         echo "minio-init done";
 
@@ -135,7 +164,8 @@ services:
       - MINIO_ACCESS_KEY=minioadmin
       - MINIO_SECRET_KEY=minioadmin123
       - MINIO_BUCKET=videos            # PUBLIC bucket (public-read, served via the CDN cache)
-      - MINIO_PRIVATE_BUCKET=members   # PRIVATE bucket (members-only, presigned URLs only)
+      - MINIO_PRIVATE_BUCKET=members   # PRIVATE bucket (members-only HLS output)
+      - MINIO_STAGING_BUCKET=video-uploads # PRIVATE originals awaiting background transcoding
       - MINIO_PUBLIC_ENDPOINT=localhost # host the BROWSER reaches (presigned URLs use this)
       - MINIO_PUBLIC_PORT=9000
       - MEDIA_BASE_URL=http://localhost:8080 # Nginx front door; public media served + cached under /media/
@@ -151,6 +181,32 @@ services:
       replicas: 2 # run 2 identical backend instances (or: docker compose up --scale server=2)
     networks:
       - videotube-net
+
+  # ---- Layer 6 dedicated workers ----
+  video-worker:
+    <<: *layer6-worker
+    command: ["npm", "run", "worker:video"]
+    cpus: 1.0
+    mem_limit: 2g
+    stop_grace_period: 2m
+
+  email-worker:
+    <<: *layer6-worker
+    command: ["npm", "run", "worker:email"]
+    environment:
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_SECURE: ${SMTP_SECURE:-false}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_FROM: ${SMTP_FROM:-}
+    stop_grace_period: 2m
+
+  # Keep one maintenance replica: it dispatches durable MongoDB work and flushes views.
+  maintenance-worker:
+    <<: *layer6-worker
+    command: ["npm", "run", "worker:maintenance"]
+    stop_grace_period: 2m
 
   # ---- load balancer / reverse proxy: Nginx ----
   nginx:

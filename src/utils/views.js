@@ -15,7 +15,6 @@ export const register_view = async (video_id) => {
     console.error("register_view failed:", e.message);
   }
 };
-
 // how many views are buffered in Redis but not yet written to Mongo (for one video)
 export const get_pending_views = async (video_id) => {
   try {
@@ -82,9 +81,9 @@ export const flush_views = async () => {
   for await (const keys of stream) {
     for (const key of keys) {
       try {
-        // GETDEL = read the value AND delete it in ONE atomic step.
-        // This is the fix for option-C: any view that arrives during the flush
-        // lands on a fresh key starting at 0, so no views are ever lost.
+        // GETDEL atomically takes this batch; concurrent views increment a fresh key.
+        // A crash after GETDEL but before MongoDB acknowledges the increment can lose
+        // this batch, which is an accepted limitation of the approximate view counter.
         const count_str = await redis.getdel(key);
         const count = count_str ? parseInt(count_str, 10) : 0;
         if (!count) continue;
@@ -102,15 +101,4 @@ export const flush_views = async () => {
       }
     }
   }
-};
-
-// run flush_views on a timer. One batched write per video per interval,
-// instead of one Mongo write per view.
-let timer = null;
-export const start_view_flusher = (interval_ms = 30000) => {
-  if (timer) return;
-  timer = setInterval(() => {
-    flush_views().catch((e) => console.error("flush cycle error:", e.message));
-  }, interval_ms);
-  console.log(`view flusher started (every ${interval_ms} ms)`);
 };

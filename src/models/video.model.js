@@ -4,8 +4,20 @@ import mongooseAggregatePaginate from "mongoose-aggregate-paginate-v2";
 const video_schema=new Schema(
     {
         video_file:{
-            type:String,//cloudinary url
-            required:true
+            type:String,//legacy media URL/key or the MinIO HLS master playlist key
+            required:function () {
+                return this.processing_status === "ready";
+            }
+        },
+        streaming_variants:{
+            type:[{
+                _id:false,
+                name:{type:String, required:true},
+                width:{type:Number, required:true},
+                height:{type:Number, required:true},
+                bandwidth:{type:Number, required:true}
+            }],
+            default:[]
         },
         thumbnail:{
             type:String,//cloudinary url
@@ -31,8 +43,36 @@ const video_schema=new Schema(
             type:Boolean,
             default:true
         },
-        // Layer 5 step 2: members-only video. When true, the video file lives in the
-        // PRIVATE MinIO bucket and is served only via a presigned URL to subscribers/owner.
+        processing_status:{
+            type:String,
+            enum:["queued","processing","ready","failed"],
+            default:"ready",
+            index:true
+        },
+        source_key:{
+            type:String,
+            select:false
+        },
+        processing_token:{
+            type:String,
+            select:false
+        },
+        processing_error:{
+            type:String,
+            select:false
+        },
+        email_status:{
+            type:String,
+            enum:["none","queued","sending","sent","failed"],
+            default:"none",
+            select:false
+        },
+        email_token:{
+            type:String,
+            select:false
+        },
+        // Members-only outputs live in the private MinIO bucket and are served
+        // through membership-checked playback routes (legacy MP4s use presigned URLs).
         members_only:{
             type:Boolean,
             default:false
